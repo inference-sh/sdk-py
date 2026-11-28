@@ -109,7 +109,7 @@ def test_typed_declarations_accepted():
         # bare slugs; a dotted one is a capability
         (["aikido-mcp", "slack.channels.read"],
          [{"slug": "aikido-mcp"}, {"slug": "slack", "capabilities": ["slack.channels.read"]}]),
-        # the company block and an inline auth scheme pass through, in canonical order
+        # the company block and an inline auth method pass through, in canonical order
         ([{"slug": "aikido-mcp", "provider": {"website": "aikido.dev", "slug": "aikido", "name": "Aikido"},
            "auth": {"kind": "oauth2", "flow": "authorization_code", "token_endpoint": "https://a/t", "authorization_endpoint": "https://a/a"}}],
          [{"slug": "aikido-mcp", "provider": {"slug": "aikido", "name": "Aikido", "website": "aikido.dev"},
