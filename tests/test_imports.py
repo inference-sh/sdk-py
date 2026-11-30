@@ -452,6 +452,18 @@ def test_admin_invoice_preview_nothing_to_invoice_code():
     assert ErrorCode.NOTHING_TO_INVOICE.value == "nothing_to_invoice"
 
 
+def test_agent_requirement_types_exported():
+    from inferencesh.types import (
+        AgentRequirementsResponse,
+        AgentRequirementStatus,
+        SandboxCredentialMode,
+    )
+
+    assert AgentRequirementStatus.AGENT_REQUIREMENT_NOT_GIVEN.value == "not_given"
+    assert SandboxCredentialMode.SANDBOX_CREDENTIAL_ASK.value == "ask"
+    assert AgentRequirementsResponse.__name__ == "AgentRequirementsResponse"
+
+
 def test_create_agent_message_request_is_gone():
     """/agents/run takes MessageInput; the old request type is not generated."""
     from inferencesh import types
