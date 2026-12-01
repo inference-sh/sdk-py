@@ -672,6 +672,11 @@ class SecretCreateRequest(TypedDict, total=False):
     # personal): a new label adds a key beside the others, the same label
     # replaces that key's value. Empty: the owner's default key.
     label: str
+    # Hosts are the sites the key may go to, written by its owner: each is
+    # a SecretSend allow rule for the key (SecretHostsSetRequest's rules).
+    # For a plain secret or a key of a provider whose row names no hosts;
+    # a key its provider binds to hosts is refused them.
+    hosts: List[str]
 
 # SecretProviderRequest attaches an existing secret to a provider's
 # credential — the link a secret gets when it is created against a provider.
@@ -688,6 +693,9 @@ class SecretProviderRequest(TypedDict, total=False):
 class SecretUpdateRequest(TypedDict, total=False):
     value: str
     description: Optional[str]
+    # Hosts, when given, replaces the sites the key may go to, as PUT
+    # /secrets/{key}/hosts does; absent leaves them.
+    hosts: Optional[List[str]]
 
 class CredentialConnectRequest(TypedDict, total=False):
     provider: str
@@ -709,11 +717,25 @@ class CredentialConnectRequest(TypedDict, total=False):
     # (CredentialConfigDTO.Apps). Empty: the default one; refused when the
     # caller has several and none is the default.
     app_credential_id: str
+    # Hosts are where the login this connect creates sends its keys
+    # (CredentialHosts), checked by the auth provider's host rules.
+    # Omitted: its auth provider's. A reconnect keeps the login's hosts:
+    # PUT /credentials/{provider}/hosts changes them.
+    hosts: Optional[CredentialHosts]
+    # VaultID is a vault the login this connect makes joins, as that
+    # vault's login for the provider: a login of the provider the vault
+    # held leaves it (and stays in the workspace). The caller must be able
+    # to change the vault's members (POST /vaults/{id}/credentials),
+    # checked before the provider is reached and again as an OAuth connect
+    # completes. The login is still the workspace's and joins the default
+    # vault as any login does; it becomes the provider's default only when
+    # the workspace has none. Empty: no vault beyond the default.
+    vault_id: str
 
 # CredentialCompleteOAuthRequest is what the provider's redirect delivered:
 # the code and state, the PKCE verifier the client kept, and every other
 # query param the callback carried (QuickBooks' realmId, Shopify's shop),
-# which a scheme reads as {{callback.*}}.
+# which an auth method reads as {{callback.*}}.
 class CredentialCompleteOAuthRequest(TypedDict, total=False):
     provider: str
     type: str
@@ -730,6 +752,9 @@ class CredentialConnectResponse(TypedDict, total=False):
     # flow in its own browser tab (a CLI, an agent) shows this one: the
     # app's callback completes only a flow its browser started.
     connect_url: str
+    # Scopes are the scopes AuthURL asks the person to consent to, for the
+    # client to show before sending them there.
+    scopes: List[str]
     state: str
     code_verifier: str
     instructions: str
@@ -925,6 +950,11 @@ class SecretRequirement(TypedDict, total=False):
     key: str
     description: str
     optional: bool
+    # Hosts are where the app sends the secret (api.acme.com, or
+    # .acme.com for every host under acme.com), by the rule a provider's
+    # hosts follow (models.ValidBoundHost). A suggestion shown to the
+    # secret's owner, who may allow them up front; never a grant.
+    hosts: List[str]
 
 # CredentialRequirement is an entry under credentials: in inf.yml: a
 # credential the app uses, keyed by the credential's slug (what
@@ -965,12 +995,12 @@ class CredentialRequirement(TypedDict, total=False):
     # agent's credentials, which its sandboxes get); an app's or an MCP
     # server's entry with a mode is refused (ValidateNoMode).
     mode: SandboxCredentialMode
-    # The rest describe the platform api_key scheme a platform app's deploy
-    # catalogues for the slug: set on the scheme it creates, and filled into
+    # The rest describe the platform api_key provider a platform app's deploy
+    # catalogues for the slug: set on the provider it creates, and filled into
     # an existing one only where that is still empty (an admin's edit
     # stands). Any other deploy ignores them.
     # 
-    # DisplayName is the scheme's name ("Claude Code"); at most
+    # DisplayName is the provider's name ("Claude Code"); at most
     # MaxCredentialDisplayName characters.
     display_name: str
     # ConnectionScope is who a connection belongs to: team (empty) or user.
@@ -978,14 +1008,14 @@ class CredentialRequirement(TypedDict, total=False):
     # Instructions tell a person how to get the key (markdown, at most
     # MaxAuthProviderInstructions characters).
     instructions: str
-    # DocsURL is the scheme's documentation link.
+    # DocsURL is the provider's documentation link.
     docs_url: str
     # ExpiresAfterDays is how long a saved key lasts: it counts as expired
     # this many days after it is saved. 0 is never; at most
     # MaxExpiresAfterDays.
     expires_after_days: int
 
-# CompanySeed is a provider (the company behind a credential) as an app
+# CompanySeed is a company (the one behind a credential) as an app
 # declares it: enough to create its catalog row when none exists.
 class CompanySeed(TypedDict, total=False):
     slug: str
@@ -1040,7 +1070,8 @@ class AppSandbox(TypedDict, total=False):
 # use.
 class DeployWarning(TypedDict, total=False):
     # Code identifies the check: readonly_broad_credential,
-    # unused_credential, missing_annotations, unapproved_platform_scope.
+    # unused_credential, missing_annotations, unapproved_platform_scope,
+    # ram_capped, secret_without_hosts.
     code: str
     # Function is the function the warning is about, when it is about one.
     function: str
@@ -1491,31 +1522,52 @@ class AlwaysAllowOptionsDTO(TypedDict, total=False):
     options: List[AlwaysAllowOptionDTO]
     # Default is the key of the narrowest option, "" when there is none.
     default: str
+    # DenyOptions are "always deny" on a secret send interrupt: rules of
+    # effect deny on the secret owner's rung, saved by the same POST
+    # .../always-allow with their key. Saved, every later send of the
+    # secret to the host is refused without asking. Empty elsewhere.
+    deny_options: List[AlwaysAllowOptionDTO]
     # Unavailable says why there are no options: a policy allows only its
     # own rules, or no chat rule could allow this call.
     unavailable: str
-    # SecretSend is set when the call is an agent of another team sending
-    # the runner's own secrets: what it sends and where. Approving the call
-    # sends them; the prompt names them.
+    # SecretSend is set when the call sends secrets: an agent of another
+    # team sending the runner's own with a call, or a secret send
+    # interrupt (a task's, a sandbox's) asking about one secret and host.
+    # Approving sends them; the prompt names them.
     secret_send: Optional[SecretSendDTO]
 
-# SecretSendDTO is an agent of another team asking to send the runner's
-# secrets with a call: "alice/helper wants to send OPENAI_API_KEY to
-# alice.example". It rides on the call's approval interrupt (meta
-# secret_send) and on its always-allow options.
+# SecretSendDTO is something asking to send secrets to a host: "alice/helper
+# wants to send OPENAI_API_KEY to alice.example". It rides on a call's
+# approval interrupt (meta secret_send) and on always-allow options.
 class SecretSendDTO(TypedDict, total=False):
+    # Subject is what sends them, as a SecretSend rule names it: agent:<id>,
+    # app:<id>, sandbox:<id>; SubjectName is how people know it (the
+    # agent's or app's namespace/name, the sandbox's name).
+    subject: str
+    subject_name: str
+    # TaskID is the task that asked, on a task's send; SandboxID the
+    # sandbox's.
+    task_id: str
+    sandbox_id: str
     # Agent is the agent as people know it (namespace/name); AgentID is
-    # its id.
+    # its id. Set for an agent's call.
     agent: str
     agent_id: str
     # AgentVersionID is the agent version making the call: approving the
     # prompt approves this version's send only.
     agent_version_id: str
-    # Host is where the call sends them.
+    # Host is where they are sent; "*" on a send that stands for many
+    # hosts.
     host: str
-    # Secrets are the runner's secrets the call sends, by name: secret
-    # keys (OPENAI_API_KEY) and logins (credential:github).
+    # Secret is the one secret a secret send interrupt asks about, by
+    # name; Secrets holds it too.
+    secret: str
+    # Secrets are the secrets sent, by name: secret keys (OPENAI_API_KEY)
+    # and logins (credential:github).
     secrets: List[str]
+    # DeclaredByApp: the app that asked lists Host under the secret's
+    # hosts: in inf.yml. A suggestion its author made, not a grant.
+    declared_by_app: bool
 
 # AlwaysAllowRequest is POST /chats/{id}/tools/{toolId}/always-allow. The
 # api saves the option's rules to the chat and approves the call once.
@@ -1570,6 +1622,26 @@ class ContentGuardConfig(TypedDict, total=False):
     # team or org minimum still raises it.
     strictness: Optional[ChatStrictness]
 
+# CredentialHosts are where a credential's keys go: the host fields of its
+# auth provider's method (shared.AuthMethod Hosts, Sign[].Hosts,
+# Bot.Hosts), copied from the auth provider when the credential is created
+# and its owner's to change after. Only these are read when the
+# credential's keys are bound; how each key is placed (in, param_name,
+# value_prefix, in_body, jwt, sign, transport) stays the auth provider's.
+# Each entry is a host as an auth method's hosts take one: exact, with its
+# port when not the default, or beginning with a dot for every host under
+# a domain (models.ValidBoundHost). No host: the key is bound nowhere.
+class CredentialHosts(TypedDict, total=False):
+    # Hosts are where every key the method binds goes (AuthMethod.Hosts):
+    # a pasted key's fields, a minted token, an access token. A signing
+    # pair with hosts of its own and the bot token go to theirs.
+    hosts: List[str]
+    # Sign are the hosts a signing pair signs toward, by the pair's key_id
+    # (AuthMethodSign.Hosts); a pair not named here signs toward Hosts.
+    sign: Dict[str, List[str]]
+    # Bot are the hosts the login's bot token goes to (AuthMethodBot.Hosts).
+    bot: List[str]
+
 # CredentialSecretRef names one secret linked to a credential: the row's
 # id, the key it is stored under and when its value last changed.
 class CredentialSecretRef(TypedDict, total=False):
@@ -1578,7 +1650,7 @@ class CredentialSecretRef(TypedDict, total=False):
     updated_at: str
 
 # CompanySummary is the company a credential slug belongs to: the
-# providers row's identity, for grouping and display.
+# companies row's identity, for grouping and display.
 class CompanySummary(TypedDict, total=False):
     slug: str
     name: str
@@ -1604,7 +1676,7 @@ class CredentialConfigDTO(TypedDict, total=False):
     icon_url: str
     how_it_works: List[str]
     # Instructions tell a person how to get what this credential asks for
-    # (markdown, links allowed): the auth scheme's.
+    # (markdown, links allowed): the auth provider's.
     instructions: str
     docs_url: str
     secret_fields: List[SecretFieldConfig]
@@ -1629,6 +1701,11 @@ class CredentialConfigDTO(TypedDict, total=False):
     # platform team, whose usual app serves every workspace. The form then
     # asks which is meant (CredentialAppRequest.Scope). Empty: the team's.
     own_app_scope: CredentialScope
+    # PersonalApp: a member can hold an app of their own for this provider
+    # (CredentialAppRequest.Scope "user"), which only the logins they
+    # connect through it use. False where the provider's apps deliver
+    # events to the workspace.
+    personal_app: bool
     # AppNoun is what that app is called ("GitHub App") when it is not an
     # OAuth sign-in app: its logins connect something other than a person
     # signing in (an installation). Empty: an OAuth app logins sign in
@@ -1658,6 +1735,20 @@ class CredentialConfigDTO(TypedDict, total=False):
     # by side, each addressed by its account_id; the default (is_primary) is
     # used where none is named.
     multi_account: bool
+    # Methods are the ways to connect a login, one action each, Type's
+    # first: a sign-in, or a key pasted into its Fields. Slack has both.
+    methods: List[CredentialMethodDTO]
+
+# CredentialMethodDTO is one way to connect a login to a provider.
+class CredentialMethodDTO(TypedDict, total=False):
+    # Type is the login it makes: oauth to sign in (through the config's
+    # app, whose keys are the config's SecretFields), api_key and the
+    # other key types to paste Fields.
+    type: str
+    # Fields are what a person pastes. None for a sign-in.
+    fields: List[SecretFieldConfig]
+    # Instructions tell a person how to get them (markdown).
+    instructions: str
 
 # SecretFieldConfig defines a secret field for the UI
 class SecretFieldConfig(TypedDict, total=False):
@@ -1666,7 +1757,10 @@ class SecretFieldConfig(TypedDict, total=False):
     placeholder: str
     sensitive: bool
     optional: bool
-    # Pattern is the scheme field's pattern (shared.SecretField.Pattern).
+    # Plain: the value is not a secret (shared.SecretField.Plain), a
+    # setting the form may show as typed.
+    plain: bool
+    # Pattern is the method field's pattern (shared.SecretField.Pattern).
     pattern: str
 
 # SearchRequest represents a search request.
@@ -1966,6 +2060,11 @@ class TeamRoleRequiredMeta(TypedDict, total=False):
 class InOtherWorkspaceMeta(TypedDict, total=False):
     team_id: str
 
+# StaffViewAvailableMeta is the meta of a staff_view_available error: the
+# team that owns the row, to view as.
+class StaffViewAvailableMeta(TypedDict, total=False):
+    team_id: str
+
 # VisibilityNotAllowedMeta is the meta of a visibility_not_allowed error:
 # the resource, the visibility refused and the ones it may take.
 class VisibilityNotAllowedMeta(TypedDict, total=False):
@@ -2148,6 +2247,10 @@ class CreateFormRequest(TypedDict, total=False):
     schema: Any
     submit_policy: FormSubmitPolicy
     visibility: Visibility
+    # NotifyOnSubmission and WeeklyDigest switch on the owner's emails
+    # (FormDTO); both default to off.
+    notify_on_submission: bool
+    weekly_digest: bool
 
 # UpdateFormRequest patches a form; nil fields are left as they are.
 class UpdateFormRequest(TypedDict, total=False):
@@ -2156,6 +2259,8 @@ class UpdateFormRequest(TypedDict, total=False):
     schema: Any
     status: Optional[FormStatus]
     submit_policy: Optional[FormSubmitPolicy]
+    notify_on_submission: Optional[bool]
+    weekly_digest: Optional[bool]
 
 # SubmitFormRequest is one person's answers to a form. data is validated
 # against the form's schema.
@@ -2724,21 +2829,25 @@ class RequirementError(TypedDict, total=False):
     action: Optional[SetupAction]
 
 # SetupAction provides actionable info for resolving a missing requirement
-class SetupAction(TypedDict, total=False):
-    type: SetupActionType
-    provider: str
-    provider_name: str
-    scopes: List[str]
-    scope_descriptions: Dict[str, str]
+SetupAction = TypedDict('SetupAction', {
+    'type': 'SetupActionType',
+    'provider': 'str',
+    'provider_name': 'str',
+    'scopes': 'List[str]',
+    'scope_descriptions': 'Dict[str, str]',
     # Secrets are the keys to supply for an add_secret action on a
     # provider: saved against Provider, they become its credential.
-    secrets: List[str]
+    'secrets': 'List[str]',
     # ProviderWebsite is where the logo of a provider the platform does not
     # list comes from; sent back when the keys are saved.
-    provider_website: str
-    # Instructions tell a person how to get what the provider's scheme
+    'provider_website': 'str',
+    # Instructions tell a person how to get what the provider
     # asks for (markdown, links allowed).
-    instructions: str
+    'instructions': 'str',
+    # Or is another way to meet the requirement: an add_secret pasting
+    # the provider's key method instead of a connect (Slack's bot token).
+    'or': 'Optional[SetupAction]',
+}, total=False)
 
 # CheckRequirementsRequest is the request body for checking requirements
 class CheckRequirementsRequest(TypedDict, total=False):
@@ -3584,7 +3693,7 @@ class A2UISurface(TypedDict, total=False):
     dataModel: Any
 
 # SecretField is one value a person pastes to connect an api_key or http
-# scheme: its vault key and how the form asks for it. Several fields make
+# method: its vault key and how the form asks for it. Several fields make
 # a multi-secret provider (Kling's access and secret key).
 class SecretField(TypedDict, total=False):
     key: str
@@ -3592,13 +3701,19 @@ class SecretField(TypedDict, total=False):
     placeholder: str
     sensitive: bool
     optional: bool
+    # Plain marks a value that is not a secret (a bucket, a project id),
+    # written by the provider's recipe or row: the one way a field reaches
+    # a run as plain configuration (authmethods.RowSettings). A field not
+    # marked is a secret, whatever its name; Sensitive and Plain together
+    # are refused.
+    plain: bool
     # Pattern, when set, is a regular expression (RE2) a saved value must
     # match, so a pasted login link or the wrong key is refused on save
     # instead of failing the first run ("^sk-ant-oat01-").
     pattern: str
 
-# AuthMethodSign is one key pair a scheme signs requests with
-# (AuthMethod.Sign), and how: which of the scheme's fields is the access
+# AuthMethodSign is one key pair a method signs requests with
+# (AuthMethod.Sign), and how: which of the method's fields is the access
 # key id (sent in the clear, in the request's Authorization) and which
 # the secret key, the hosts the pair signs toward, and the signature
 # itself as data. Preset names a vendor's parameter set (SignPresets); a
@@ -3619,7 +3734,7 @@ class AuthMethodSign(TypedDict, total=False):
     region: str
     service: str
     # Hosts are the hosts this pair signs toward, each exact; empty is
-    # the scheme's Hosts. One of the two is required.
+    # the method's Hosts. One of the two is required.
     hosts: List[str]
     # The parameters (SignParams says what each does). The four that may
     # be empty on purpose are pointers: "" overrides a preset's value,
@@ -3639,7 +3754,7 @@ class AuthMethodSign(TypedDict, total=False):
     host: str
     token_header: Optional[str]
 
-# AuthMethodJWT is the token a scheme's key is made as (AuthMethod.JWT): a
+# AuthMethodJWT is the token a method's key is made as (AuthMethod.JWT): a
 # JWT with the header {"alg": Alg, "typ": "JWT"} and the claims iss
 # (Issuer's value, when named), exp (now + TTL), nbf (now - NotBefore,
 # when set) and Claims, signed with Secret's value.
@@ -3667,6 +3782,32 @@ class AuthMethodRevoke(TypedDict, total=False):
     # ClientAuth also sends client_id and client_secret in the form
     # (Discord).
     client_auth: bool
+
+# AuthMethodKeyCheck is a call that asks the provider whether a pasted key
+# works and whose it is (Slack's auth.test). The method's first required
+# field goes on it as the method sends it (In, ParamName, ValuePrefix),
+# to a URL on one of the method's Hosts. A 4xx answer refuses the key, as
+# does OK not rendering "true"; a 5xx or no answer is the provider's
+# failure, not the key's. Templates read the JSON answer as
+# {{response.*}} and its headers, lower-cased, as {{headers.*}}.
+class AuthMethodKeyCheck(TypedDict, total=False):
+    url: str
+    # Method is GET or POST; default GET.
+    method: str
+    # OK must render "true" for a key to be accepted, for a provider that
+    # refuses with a 200 ("{{response.ok}}"). Empty: any 2xx accepts it.
+    ok: str
+    # Error is the provider's reason for a refusal ("{{response.error}}").
+    error: str
+    # Name is the account the key acts as, shown on its login.
+    name: str
+    # BotScopes are the scopes granted to a key that is a bot's, comma or
+    # space separated ("{{headers.x-oauth-scopes}}"): its login holds them
+    # as a sign-in that installs the bot does (BotScopePrefix).
+    bot_scopes: str
+    # Metadata is what the login stores about the account, by key, as an
+    # oauth2 method's Metadata.
+    metadata: Dict[str, str]
 
 # AuthMethodAppKey is one key of the OAuth app a login goes through. The
 # client id and secret are implied (PREFIX_CLIENT_ID, PREFIX_CLIENT_SECRET);
@@ -3769,6 +3910,10 @@ class AuthMethodCapability(TypedDict, total=False):
 # omitted from env and metadata, blank as identifier or name.
 AuthMethod = TypedDict('AuthMethod', {
     'kind': 'AuthMethodKind',
+    # Instructions tell a person how to get what this method asks for
+    # (markdown). Set on a method beside another (Slack's bot token beside
+    # its sign-in): the provider's own instructions are the other's.
+    'instructions': 'str',
     # Flow is the oauth2 grant; empty means authorization_code.
     'flow': 'AuthMethodFlow',
     # Fields are what a person pastes (api_key and http kinds).
@@ -3785,6 +3930,9 @@ AuthMethod = TypedDict('AuthMethod', {
     # key goes in the body alone. It needs Hosts; without them the key is
     # an environment variable as before.
     'in_body': 'bool',
+    # KeyCheck asks the provider about a pasted key before it is stored.
+    # None: the fields' patterns are the only check.
+    'key_check': 'Optional[AuthMethodKeyCheck]',
     # Scheme and BearerFormat describe an http kind's Authorization header.
     'scheme': 'AuthMethodHTTPScheme',
     'bearer_format': 'str',
@@ -3795,7 +3943,7 @@ AuthMethod = TypedDict('AuthMethod', {
     # a top-level domain or a registry's suffix such as ".co.uk", and may
     # be a company's shared domain such as ".googleapis.com", a broad
     # destination; models.ValidHostSuffix): the key a person
-    # pastes, or an oauth2 scheme's access token. A scheme with hosts
+    # pastes, or an oauth2 method's access token. A method with hosts
     # binds its secrets: a run behind the egress gateway holds a
     # placeholder for each, and the gateway puts the value in only on the
     # way to these hosts (authmethod.HostBinder). Empty: the secrets are
@@ -3817,7 +3965,7 @@ AuthMethod = TypedDict('AuthMethod', {
     # Hosts. The signing fields are never given to a run. api_key kind.
     'jwt': 'Optional[AuthMethodJWT]',
     # Transport says the provider's API is spoken over HTTP/2
-    # (AuthMethodTransportH2: gRPC), so a run given one of the scheme's
+    # (AuthMethodTransportH2: gRPC), so a run given one of the method's
     # bound secrets goes only to an engine whose egress gateway speaks it
     # (egress_h2). Empty: HTTP/1.1 serves, and any gateway does. It needs
     # Hosts, as InBody does.
@@ -3884,7 +4032,7 @@ AuthMethod = TypedDict('AuthMethod', {
     'issuer': 'str',
     'authorization_response_iss_parameter_supported': 'bool',
     # Callback is the name of the redirect URI the app was registered with
-    # (<app>/settings/secrets/oauth/<callback>). Empty = the slug. Schemes
+    # (<app>/settings/secrets/oauth/<callback>). Empty = the slug. Methods
     # whose clients are registered once for many slugs share one (an MCP
     # server's dynamically registered client and the Client ID Metadata
     # Document name the "mcp" callback); the flow's provider then comes
@@ -5174,6 +5322,9 @@ class CredentialDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     account_identifier: str
     account_name: str
     scopes: StringSlice
+    # ScopesUnconfirmed: Scopes are the ones asked for; the provider did
+    # not say which it granted (Credential.ScopesUnconfirmed).
+    scopes_unconfirmed: bool
     # AllowedScopes, on an OAuth app row (grant credentials), is every
     # scope a login through it may request; absent when any scope may be
     # (a team's own client by default). Never set on a login.
@@ -5183,6 +5334,10 @@ class CredentialDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     metadata: Dict[str, Any]
     is_primary: bool
     error_message: str
+    # Hosts are where the credential's keys go (CredentialHosts): copied
+    # from its auth provider when it was created, its owner's to change
+    # (PUT /credentials/{provider}/hosts). Absent on an OAuth app.
+    hosts: Optional[CredentialHosts]
     # Secrets are the secret rows linked to the credential (a key's values),
     # by row and key, never by value. Filled on the vault's api_key configs,
     # on a config's app when it is the caller's workspace's own (which of
@@ -5298,6 +5453,10 @@ class FormDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     schema: Any
     status: FormStatus
     submit_policy: FormSubmitPolicy
+    # NotifyOnSubmission emails the form's creator on each new submission;
+    # WeeklyDigest emails them a weekly summary. Both off by default.
+    notify_on_submission: bool
+    weekly_digest: bool
 
 # FormSubmissionDTO is one set of answers to a form.
 class FormSubmissionDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -5549,8 +5708,10 @@ class SandboxDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # its box started, whichever is later.
     last_activity_at: Optional[str]
     # APIScopes are what the box may do with our API beyond running its
-    # remote: copied when it was made (CreateSandboxRequest.APIScopes, or
-    # its agent's), for its whole life. Absent or empty: nothing beyond the remote.
+    # remote, now: for a sandbox a person made, what its create asked
+    # (CreateSandboxRequest.APIScopes); for an agent's, what its run's
+    # agent version declares, cut to what the run's starter holds. Absent
+    # or empty: nothing beyond the remote.
     api_scopes: List[Scope]
 
 # SecretDTO for API responses - VALUE IS NEVER EXPOSED
@@ -5945,6 +6106,9 @@ class Scope(str, Enum):
     # chat's approval policy (allow every tool, skip hooks, allow rules).
     # Held only by the account holder's own sign-in.
     APPROVALS_WRITE = "approvals:write"
+    # ScopeApprovalsRead lists the approval requests the caller may answer
+    # and their history (GET /interrupts).
+    APPROVALS_READ = "approvals:read"
     # ScopeAdminRead views platform administration (/admin GET). Held
     # only by an admin's own sign-in; the route's admin gate decides
     # whether it carries power.
@@ -6077,6 +6241,9 @@ class EgressGrantReason(str, Enum):
     SCOPES_MISSING = "scopes_missing"
     SCOPE_ENDED = "scope_ended"
     REVOKED_BY_OWNER = "revoked_by_owner"
+    # EgressGrantReasonRulesChanged: a secret's grant a rule allowed, whose
+    # owner's rules no longer allow it. The next use decides again.
+    RULES_CHANGED = "rules_changed"
 
 class EngineCapability(str, Enum):
     # EngineCapabilityEgressGateway: the engine runs its sandboxes behind
@@ -6163,6 +6330,13 @@ class EngineCapability(str, Enum):
     # entry as a name no host has: it is sent none
     # (EngineCapabilities.Takes), and a task that may get one requires it.
     EGRESS_HOST_SUFFIX = "egress_host_suffix"
+    # EngineCapabilityEgressHostAny: the engine's gateway reads a binding
+    # whose hosts are BoundHostAny as one for any host, asked about per
+    # host: it is sent pending, and the API gives its value toward a host
+    # only when the egress decision allows it there. Any other engine is
+    # sent none (EngineCapabilities.Takes), and a task that may get one
+    # requires it.
+    EGRESS_HOST_ANY = "egress_host_any"
 
 # MaxOvercommit and MaxCPUSlots bound what EngineCapacityPolicy may say.
 class EngineCapacityLimit(IntEnum):
@@ -6202,6 +6376,13 @@ class ErrorCode(str, Enum):
     # ErrorCodeInOtherWorkspace: the resource lives in another workspace
     # the caller belongs to and could open there (InOtherWorkspaceMeta).
     IN_OTHER_WORKSPACE = "in_other_workspace"
+    # ErrorCodeStaffViewAvailable (403): a platform admin read a row of a
+    # team they are not in, without the platform power that would have let
+    # them (it timed out, or was dropped to open user content). Anyone else
+    # gets the not found. The client offers to view as the team
+    # (StaffViewAvailableMeta): a recorded reason and the impersonation
+    # grant, then the request again.
+    STAFF_VIEW_AVAILABLE = "staff_view_available"
     # ErrorCodeVisibilityNotAllowed (400): the resource cannot take the
     # visibility asked for (models.VisibilityDeclarer): a task, a flow run
     # or an engine is private or team, never org, public or unlisted.
@@ -6979,6 +7160,12 @@ class GraphEdgeType(str, Enum):
 # allow starts the turn, a deny ends the run.
 class InterruptResourceType(str, Enum):
     INTERRUPT_RESOURCE_TURN = "turn"
+    # InterruptResourceSecretSend is a request to send a secret to a host its
+    # owner has not approved (INF-1404). Its ResourceID is "<secret ref>|<host>",
+    # one pending per pair; its reason is InterruptReasonEgressLogin and its
+    # meta an EgressLoginAskMeta naming the Secret and the Approver. It may
+    # have no run and no chat (run_id, chat_id "").
+    INTERRUPT_RESOURCE_SECRET_SEND = "secret_send"
     INTERRUPT_RESOURCE_TOOL_INVOCATION = "tool_invocation"
     INTERRUPT_RESOURCE_HOOK_EVENT = "hook_event"
 
@@ -7398,6 +7585,7 @@ class NotificationType(str, Enum):
     AUTO_RECHARGE = "auto_recharge"
     PAYMENT_SUCCESS = "payment_success"
     PAYMENT_FAILED = "payment_failed"
+    PAYMENT_INCOMPLETE = "payment_incomplete"
     USAGE_SUMMARY = "usage_summary"
     SPENDING_LIMIT = "spending_limit"
     INVOICE = "invoice"
@@ -7430,6 +7618,11 @@ class NotificationType(str, Enum):
     TEAM_INVITE = "team_invite"
     # An admin decided the team's entitlement request
     ENTITLEMENT_REQUEST = "entitlement_request"
+    # A request waits for the recipient's approval (an interrupt with no chat)
+    APPROVAL_REQUEST = "approval_request"
+    # Form notifications, to a form's owner when the form asks for them
+    FORM_SUBMISSION = "form_submission"
+    FORM_DIGEST = "form_digest"
 
 class NotificationStatus(str, Enum):
     PENDING = "pending"
