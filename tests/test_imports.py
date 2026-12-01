@@ -457,3 +457,16 @@ def test_create_agent_message_request_is_gone():
     from inferencesh import types
 
     assert not hasattr(types, "CreateAgentMessageRequest")
+
+
+def test_v044_credential_hosts_and_auth_method_key_check_exported():
+    """go/models v0.8.218 added host binding and key-check types on the generated surface."""
+    from inferencesh import types
+
+    for name in (
+        "AuthMethodKeyCheck",
+        "CredentialHosts",
+        "CredentialMethodDTO",
+        "StaffViewAvailableMeta",
+    ):
+        assert hasattr(types, name), f"missing generated type {name}"
