@@ -325,14 +325,18 @@ def test_agent_permissions_on_version_config_contract():
     version_config: AgentConfigInput = {
         "name": "cron-runner",
         "permissions": perms,
+        "vault": "vault_team_ops",
     }
     assert version_config["permissions"]["allow_all_tools"] is True
+    assert version_config["vault"] == "vault_team_ops"
 
     published: AgentVersionDTO = {
         "id": "ver_1",
         "permissions": {"allow_all_tools": False},
+        "vault": "vault_team_ops",
     }
     assert published["permissions"]["allow_all_tools"] is False
+    assert published["vault"] == "vault_team_ops"
 
     chat_settings: ChatSettingsRequest = {"allow_all_tools": True}
     assert chat_settings["allow_all_tools"] is True
