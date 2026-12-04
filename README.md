@@ -451,7 +451,7 @@ from inferencesh import inference, lifecycle_hook, HookEvent
 client = inference(api_key="your-api-key")
 
 agent = client.agents.create({
-    "core_app": {"ref": "openrouter/claude-sonnet-4@abc"},
+    "core_app": {"ref": "anthropic/claude-sonnet-5-5@abc"},
     "hooks": [
         lifecycle_hook(HookEvent.TURN_START)
             .webhook("https://example.com/on-turn")
