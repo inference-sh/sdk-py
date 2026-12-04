@@ -480,6 +480,23 @@ class InternalToolsBuilder:
         self._config["knowledge"] = enabled
         return self
 
+    def wait(self, enabled: bool = True) -> "InternalToolsBuilder":
+        """Enable the wait tool (pause a run until a deadline or external signal).
+
+        Opt-in; not included in all().
+        """
+        self._config["wait"] = enabled
+        return self
+
+    def credentials(self, enabled: bool = True) -> "InternalToolsBuilder":
+        """Enable credentials_search and credentials_ask (opt-in).
+
+        The agent can see which logins the person running it has and prompt
+        them to connect a provider.
+        """
+        self._config["credentials"] = enabled
+        return self
+
     def all(self) -> "InternalToolsBuilder":
         """Enable all internal tools."""
         self._config["plan"] = True

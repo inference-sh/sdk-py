@@ -581,6 +581,28 @@ class TestInternalToolsBuilder:
         config = internal_tools().plan(False).memory(True).build()
         assert config == {"plan": False, "memory": True}
 
+    def test_enable_wait(self):
+        config = internal_tools().wait().build()
+        assert config == {"wait": True}
+
+    def test_disable_wait(self):
+        config = internal_tools().wait(False).build()
+        assert config == {"wait": False}
+
+    def test_enable_credentials(self):
+        config = internal_tools().credentials().build()
+        assert config == {"credentials": True}
+
+    def test_disable_credentials(self):
+        config = internal_tools().credentials(False).build()
+        assert config == {"credentials": False}
+
+    def test_all_and_none_leave_wait_and_credentials_unset(self):
+        assert "wait" not in internal_tools().all().build()
+        assert "credentials" not in internal_tools().none().build()
+        config = internal_tools().wait().credentials().none().build()
+        assert config["wait"] is True and config["credentials"] is True
+
 
 class TestFluentAPIChaining:
     """Tests for full fluent API chains."""
