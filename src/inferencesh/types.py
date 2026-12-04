@@ -596,6 +596,10 @@ class AdminElevationStatus(TypedDict, total=False):
     admin_power: bool
     admin_power_until: Optional[str]
     admin_power_withheld: str
+    # AdminActionUntil is when the admin action window ends, while the
+    # power is held and the window is open: until then admin writes and
+    # sensitive admin actions ask nothing more.
+    admin_action_until: Optional[str]
 
 # AdminElevationDropResponse is DELETE /device/auth/elevate. Dropped is
 # false when the session held no elevation (a CLI login) or no staff power
@@ -3991,8 +3995,9 @@ AuthMethod = TypedDict('AuthMethod', {
     # authorize URL and the token body; default "client_id" (TikTok:
     # "client_key").
     'client_id_param': 'str',
-    # ExtraAuthorizeParams are appended to the authorize URL verbatim
-    # (Google's access_type=offline). AddScopesParams override them when
+    # ExtraAuthorizeParams are appended to the authorize URL (Google's
+    # access_type=offline). Values are templates ({{application_id}} from
+    # the app's extra keys); one that renders blank is left out. AddScopesParams override them when
     # re-authorizing for more scopes (Google's include_granted_scopes).
     'extra_authorize_params': 'Dict[str, str]',
     'add_scopes_params': 'Dict[str, str]',
@@ -4054,6 +4059,11 @@ AuthMethod = TypedDict('AuthMethod', {
     'revocation_endpoint': 'str',
     'client_auth': 'AuthMethodClientAuth',
     'token_request': 'AuthMethodTokenRequest',
+    # TokenParams are fields added to a token request, by its grant_type,
+    # for a server that wants more than RFC 6749's (Basecamp's
+    # type=web_server on the code exchange, type=refresh on a refresh).
+    # Values are templates. Empty = none.
+    'token_params': 'Dict[str, Dict[str, str]]',
     # Headers go on every request to the provider (User-Agent for Reddit,
     # Notion-Version); values are templates ({{client_id}} for Twitch's
     # Client-Id).
@@ -7372,12 +7382,17 @@ class StepUpAction(str, Enum):
     # StepUpSecretReveal: read a stored secret's value or a webhook signing
     # secret, or generate a new signing secret (target: the request).
     STEP_UP_SECRET_REVEAL = "secret_reveal"
-    # StepUpAdminSession: open the staff browser session's ten-minute admin
-    # action window, inside which admin writes pass.
+    # StepUpAdminSession: open the staff browser session's admin action
+    # window (admin.session.action_window, fifteen minutes), inside which
+    # admin writes pass. Any authenticator proof of the session opens it
+    # too, so it is asked only once the window has closed.
     STEP_UP_ADMIN_SESSION = "admin_session"
-    # StepUpAdminSensitive: one sensitive admin action, every time, window
-    # or not (impersonation, revealing a setting's secret, a device
-    # identity, exporting voucher codes). Target: the request.
+    # StepUpAdminSensitive: a sensitive admin action (impersonation, a ban,
+    # revealing a setting's secret, a device identity, exporting voucher
+    # codes, a role change). Viewing as a team and a ban or unban are
+    # answered without asking by the admin action window while the session
+    # holds platform power from the same client (auth.staffWindowCovers);
+    # the rest ask every time. Target: the request.
     STEP_UP_ADMIN_SENSITIVE = "admin_sensitive"
     # StepUpTeamMemberChange: add someone to a team, invite them, or change
     # a member's role (target: team|email or user|role).
@@ -7608,6 +7623,7 @@ class NotificationType(str, Enum):
     SUBSCRIPTION_CANCELED = "subscription_canceled"
     SUBSCRIPTION_PAYMENT_FAILED = "subscription_payment_failed"
     SUBSCRIPTION_TRIAL_ENDING = "subscription_trial_ending"
+    PAYMENT_DUE = "payment_due"
     # Account notifications
     WELCOME = "welcome"
     WELCOME_AGENTS = "welcome_agents"
