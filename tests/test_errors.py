@@ -57,6 +57,26 @@ class TestSetupAction:
         assert action.provider_website == "https://acme.example"
         assert action.instructions == "Create a key at [Acme](https://acme.example/keys)."
 
+    def test_from_dict_parses_or_alternate_setup_action(self):
+        """Slack requirements may offer connect or pasting a bot token (SetupAction.or)."""
+        action = SetupAction.from_dict({
+            "type": "connect",
+            "provider": "slack",
+            "provider_name": "Slack",
+            "or": {
+                "type": "add_secret",
+                "provider": "slack",
+                "secrets": ["SLACK_BOT_TOKEN"],
+                "instructions": "Paste a bot token from the Slack app settings.",
+            },
+        })
+        assert action.type == "connect"
+        assert action.provider == "slack"
+        assert action.or_ is not None
+        assert action.or_.type == "add_secret"
+        assert action.or_.secrets == ["SLACK_BOT_TOKEN"]
+        assert action.or_.instructions.startswith("Paste a bot token")
+
 class TestRequirementError:
     def test_from_dict_with_nested_action(self):
         err = RequirementError.from_dict({

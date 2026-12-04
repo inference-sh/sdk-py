@@ -333,6 +333,52 @@ def test_run_raises_requirements_not_met_with_add_secret_action(monkeypatch, pat
     assert "Acme dashboard" in action.instructions
 
 
+def test_run_raises_requirements_not_met_with_setup_action_or_alternate(
+    monkeypatch, patch_requests,
+):
+    """412 payloads may offer connect or an add_secret alternate via action.or."""
+    import inferencesh.client as client_mod
+
+    class FakeRequestsModule:
+        def request(self, method, url, params=None, data=None, headers=None, stream=False, timeout=None):
+            if url.endswith("/apps/run") and method.upper() == "POST":
+                return DummyResponse(
+                    status_code=412,
+                    json_data={
+                        "errors": [
+                            {
+                                "type": "credential",
+                                "key": "slack",
+                                "message": "Connect Slack or paste a bot token",
+                                "action": {
+                                    "type": "connect",
+                                    "provider": "slack",
+                                    "or": {
+                                        "type": "add_secret",
+                                        "provider": "slack",
+                                        "secrets": ["SLACK_BOT_TOKEN"],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                )
+            return DummyResponse()
+
+    monkeypatch.setattr(client_mod, "_require_requests", lambda: FakeRequestsModule())
+
+    client = Inference(api_key="test")
+    with pytest.raises(RequirementsNotMetError) as exc_info:
+        client.run({"app": "some/app", "input": {}}, wait=False)
+
+    action = exc_info.value.errors[0].action
+    assert action is not None
+    assert action.type == "connect"
+    assert action.or_ is not None
+    assert action.or_.type == "add_secret"
+    assert action.or_.secrets == ["SLACK_BOT_TOKEN"]
+
+
 def test_run_wait_false(tmp_path):
     """Test run() with wait=False returns task info immediately."""
     client = Inference(api_key="test")

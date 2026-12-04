@@ -35,6 +35,7 @@ class SetupAction:
     secrets: Optional[List[str]] = None  # Keys to supply for add_secret; saved against provider
     provider_website: Optional[str] = None  # Logo source for a provider the platform does not list
     instructions: Optional[str] = None  # How to get what the provider asks for (markdown)
+    or_: Optional['SetupAction'] = None  # Alternate way to meet the requirement (Slack bot token)
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional['SetupAction']:
@@ -49,6 +50,7 @@ class SetupAction:
             secrets=data.get("secrets"),
             provider_website=data.get("provider_website"),
             instructions=data.get("instructions"),
+            or_=cls.from_dict(data.get("or")),
         )
 
 
