@@ -10,6 +10,7 @@ from .sessions import (
     AsyncSessionHandle,
 )
 from .sockets import SocketsAPI, AsyncSocketsAPI
+from .sandboxes import SandboxesAPI, AsyncSandboxesAPI
 
 __all__ = [
     "SocketsAPI",
@@ -24,4 +25,6 @@ __all__ = [
     "AsyncSessionsAPI",
     "SessionHandle",
     "AsyncSessionHandle",
+    "SandboxesAPI",
+    "AsyncSandboxesAPI",
 ]

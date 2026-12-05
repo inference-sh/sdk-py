@@ -1,0 +1,925 @@
+"""Sandboxes API (client.sandboxes) and the Sandbox handle, sync and async.
+
+Mirrors js/sdk-js src/api/sandboxes.test.ts: every request goes through the
+real client._request, over a fake requests / aiohttp that answers from a queue.
+"""
+
+import base64
+import inspect
+import json
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote, urlencode
+
+import pytest
+
+import inferencesh.client as client_mod
+from inferencesh import (
+    APIError,
+    AsyncInference,
+    AsyncSandbox,
+    CommandError,
+    Inference,
+    Result,
+    Sandbox,
+    SandboxError,
+)
+import inferencesh.sandbox as sandbox_mod
+from inferencesh.api.sandboxes import AsyncSandboxesAPI, SandboxesAPI
+
+BASE = "https://api.test"
+
+
+# --------------- a fake wire for requests and aiohttp ---------------
+
+class Reply:
+    def __init__(self, status: int = 200, body: Any = None, *, raw: Optional[bytes] = None,
+                 reason: str = "OK") -> None:
+        self.status = status
+        self.reason = reason
+        self.raw = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
+
+
+class Wire:
+    """Answers each request with the next queued Reply and records it."""
+
+    def __init__(self) -> None:
+        self.replies: List[Reply] = []
+        self.calls: List[Dict[str, Any]] = []
+
+    def json(self, body: Any, status: int = 200) -> None:
+        self.replies.append(Reply(status, body))
+
+    def ok(self, data: Any) -> None:
+        self.json({"success": True, "data": data})
+
+    def bytes(self, raw: bytes) -> None:
+        self.replies.append(Reply(200, raw=raw))
+
+    def status(self, status: int, reason: str = "") -> None:
+        self.replies.append(Reply(status, raw=b"", reason=reason))
+
+    def take(self, method: str, url: str, params: Any, body: Any) -> Reply:
+        if params:
+            url = f"{url}?{urlencode(params, quote_via=quote)}"
+        self.calls.append({"method": method.upper(), "url": url, "body": body})
+        assert self.replies, f"unexpected request {method} {url}"
+        return self.replies.pop(0)
+
+    def urls(self) -> List[str]:
+        return [c["url"] for c in self.calls]
+
+
+class SyncResp:
+    def __init__(self, r: Reply) -> None:
+        self.status_code = r.status
+        self.ok = 200 <= r.status < 300
+        self.reason = r.reason
+        self.content = r.raw
+        self.text = r.raw.decode("utf-8", errors="replace")
+
+
+class FakeRequests:
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+
+    def request(self, method, url, params=None, data=None, headers=None, stream=False,
+                timeout=None):
+        return SyncResp(self.wire.take(method, url, params, json.loads(data) if data else None))
+
+    def put(self, url, data=None, headers=None):
+        return SyncResp(self.wire.take("PUT", url, None, data))
+
+    def get(self, url, timeout=None):
+        return SyncResp(self.wire.take("GET", url, None, None))
+
+
+class AsyncResp:
+    def __init__(self, r: Reply) -> None:
+        self.status = r.status
+        self.ok = 200 <= r.status < 300
+        self.reason = r.reason
+        self._raw = r.raw
+
+    async def text(self):
+        return self._raw.decode("utf-8", errors="replace")
+
+    async def read(self):
+        return self._raw
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+
+class FakeSession:
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    def request(self, method, url, params=None, json=None, headers=None):
+        return AsyncResp(self.wire.take(method, url, params, json))
+
+    def put(self, url, data=None, headers=None):
+        return AsyncResp(self.wire.take("PUT", url, None, data))
+
+    def get(self, url):
+        return AsyncResp(self.wire.take("GET", url, None, None))
+
+
+class FakeAiohttp:
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+
+    def ClientTimeout(self, total=None):  # noqa: N802 - aiohttp's name
+        return total
+
+    def ClientSession(self, timeout=None):  # noqa: N802 - aiohttp's name
+        return FakeSession(self.wire)
+
+
+@pytest.fixture
+def wire(monkeypatch) -> Wire:
+    w = Wire()
+    monkeypatch.setattr(client_mod, "_require_requests", lambda: FakeRequests(w))
+
+    async def require_aiohttp():
+        return FakeAiohttp(w)
+
+    monkeypatch.setattr(client_mod, "_require_aiohttp", require_aiohttp)
+    monkeypatch.setattr(Sandbox, "poll_interval", 0)
+    monkeypatch.setattr(AsyncSandbox, "poll_interval", 0)
+    return w
+
+
+@pytest.fixture(params=["sync", "async"])
+def mode(request) -> str:
+    return request.param
+
+
+def make_client(mode: str):
+    cls = Inference if mode == "sync" else AsyncInference
+    return cls(api_key="k", base_url=BASE)
+
+
+async def call(value: Any) -> Any:
+    """The value, awaited when the async client returned a coroutine."""
+    return await value if inspect.isawaitable(value) else value
+
+
+async def collect(it: Any) -> List[Any]:
+    if hasattr(it, "__aiter__"):
+        return [x async for x in it]
+    return list(it)
+
+
+def api(mode: str):
+    return make_client(mode).sandboxes
+
+
+def bare(mode: str):
+    c = make_client(mode)
+    return SandboxesAPI(c) if mode == "sync" else AsyncSandboxesAPI(c)
+
+
+RUNNING = {"id": "sb1", "remote_id": "rm1", "status": "running"}
+
+
+# --------------- SandboxesAPI: records ---------------
+
+async def test_list_posts_sandboxes_list(wire, mode):
+    page = {"items": [{"id": "sb-1", "name": "dev"}], "next_cursor": "c2", "has_next": True}
+    wire.json(page)
+    res = await call(api(mode).list({"limit": 1}))
+    assert res.data == page
+    assert wire.calls == [{"method": "POST", "url": f"{BASE}/sandboxes/list", "body": {"limit": 1}}]
+
+
+async def test_get(wire, mode):
+    wire.json({"id": "sb-1", "name": "dev"})
+    res = await call(api(mode).get("sb-1"))
+    assert res.data == {"id": "sb-1", "name": "dev"}
+    assert wire.calls[0]["method"] == "GET"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb-1"
+
+
+async def test_create(wire, mode):
+    wire.json({"id": "sb-new", "name": "dev"})
+    req = {"name": "dev", "vcpus": 4, "credentials": [{"slug": "github-app", "mode": "ask"}]}
+    await call(api(mode).create(req))  # type: ignore[arg-type]
+    assert wire.calls == [{"method": "POST", "url": f"{BASE}/sandboxes", "body": req}]
+
+
+@pytest.mark.parametrize("method", ["start", "stop"])
+async def test_start_stop(wire, mode, method):
+    wire.json({"id": "sb-1", "desired_state": "running" if method == "start" else "stopped"})
+    await call(getattr(api(mode), method)("sb-1"))
+    assert wire.calls[0]["method"] == "POST"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb-1/{method}"
+
+
+async def test_delete(wire, mode):
+    wire.status(204)
+    await call(api(mode).delete("sb-1"))
+    assert wire.calls[0]["method"] == "DELETE"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb-1"
+
+
+# --------------- exec ---------------
+
+async def test_exec_dispatches_on_the_remote_and_waits(wire, mode):
+    wire.ok(RUNNING)
+    wire.ok({"run": {"id": "ex1", "status": "exited", "exit_code": 0},
+             "stdout": "hi\n", "stderr": ""})
+    res = await call(api(mode).exec("sb1", "echo", args=["hi"], wait_seconds=30, timeout_ms=5000))
+    assert res["done"] is True
+    assert res["run"]["exit_code"] == 0
+    assert res["stdout"] == "hi\n"
+    assert wire.calls[1] == {
+        "method": "POST",
+        "url": f"{BASE}/remotes/rm1/execs?wait=30",
+        "body": {"command": "echo", "args": ["hi"], "timeout_ms": 5000},
+    }
+
+
+async def test_start_exec_dispatches_without_a_wait_and_sends_stdin(wire, mode):
+    wire.ok(RUNNING)
+    wire.ok({"id": "ex1", "status": "pending"})
+    run = await call(api(mode).start_exec("sb1", "cat", stdin="hello"))
+    assert run["id"] == "ex1"
+    assert wire.calls[1] == {"method": "POST", "url": f"{BASE}/remotes/rm1/execs",
+                             "body": {"command": "cat", "stdin": "hello"}}
+
+
+async def test_get_exec_exec_output_and_kill_exec(wire, mode):
+    sandboxes = api(mode)
+    wire.ok({"id": "ex1", "status": "exited", "exit_code": 0})
+    wire.ok([{"id": "o3", "exec_run_id": "ex1", "seq": 3, "stream": "stdout", "data": "aGk="}])
+    wire.ok(None)
+    wire.json({"ok": True})
+    assert (await call(sandboxes.get_exec("ex1")))["exit_code"] == 0
+    assert (await call(sandboxes.exec_output("ex1", 2)))[0]["seq"] == 3
+    assert await call(sandboxes.exec_output("ex1")) == []
+    await call(sandboxes.kill_exec("ex1"))
+    assert wire.urls() == [f"{BASE}/execs/ex1", f"{BASE}/execs/ex1/output?after_seq=2",
+                           f"{BASE}/execs/ex1/output?after_seq=0", f"{BASE}/execs/ex1/signal"]
+    assert wire.calls[3]["method"] == "POST"
+
+
+async def test_exec_waits_60_seconds_by_default(wire, mode):
+    wire.ok(RUNNING)
+    wire.ok({"run": {"id": "ex1", "status": "running"}, "stdout": "", "stderr": ""})
+    res = await call(api(mode).exec("sb1", "sleep", args=["999"]))
+    assert res["done"] is False
+    assert wire.calls[1]["url"] == f"{BASE}/remotes/rm1/execs?wait=60"
+
+
+# wait=0 answers the bare run, not a result; over 600 the API refuses.
+@pytest.mark.parametrize("wait_seconds", [0, 601, 1.5, -1, True])
+async def test_exec_refuses_wait_seconds_before_any_request(wire, mode, wait_seconds):
+    with pytest.raises(ValueError):
+        await call(api(mode).exec("sb1", "ls", wait_seconds=wait_seconds))
+    assert wire.calls == []
+
+
+# Past the heartbeat the API has sent 200; a failed wait is a problem body under it.
+async def test_exec_raises_a_problem_body_under_a_200(wire, mode):
+    wire.ok(RUNNING)
+    wire.json({"type": "https://inference.sh/problems/internal", "title": "Internal", "status": 500,
+               "detail": "Failed to wait for exec"})
+    with pytest.raises(APIError, match="HTTP 500: Failed to wait for exec") as info:
+        await call(api(mode).exec("sb1", "make", wait_seconds=300))
+    assert info.value.status_code == 500
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "running", "title": "x"},
+    {"status": 200, "title": "x"},
+    {"status": 500},
+])
+async def test_a_200_body_that_is_not_a_problem_is_returned(wire, mode, body):
+    wire.json(body)
+    assert (await call(make_client(mode)._request("get", "/x"))).data == body
+
+
+async def test_exec_keeps_the_remote_id(wire, mode):
+    sandboxes = api(mode)
+    wire.ok(RUNNING)
+    wire.ok({"run": {"id": "ex1", "status": "exited"}, "stdout": "", "stderr": ""})
+    wire.ok({"run": {"id": "ex2", "status": "killed"}, "stdout": "", "stderr": ""})
+    await call(sandboxes.exec("sb1", "true"))
+    assert (await call(sandboxes.exec("sb1", "true")))["done"] is True
+    assert len(wire.calls) == 3
+    assert wire.calls[2]["url"] == f"{BASE}/remotes/rm1/execs?wait=60"
+
+
+@pytest.mark.parametrize("status", [404, 409])
+async def test_exec_looks_the_remote_up_again_once(wire, mode, status):
+    sandboxes = api(mode)
+    wire.ok(RUNNING)
+    wire.ok({"run": {"id": "ex1", "status": "exited"}, "stdout": "", "stderr": ""})
+    await call(sandboxes.exec("sb1", "true"))
+    wire.json({"title": "gone", "status": status, "detail": "remote gone"}, status=status)
+    wire.ok({"id": "sb1", "remote_id": "rm2", "status": "running"})
+    wire.ok({"run": {"id": "ex2", "status": "exited"}, "stdout": "ok", "stderr": ""})
+    assert (await call(sandboxes.exec("sb1", "true")))["stdout"] == "ok"
+    assert wire.calls[3]["url"] == f"{BASE}/sandboxes/sb1"
+    assert wire.calls[4]["url"] == f"{BASE}/remotes/rm2/execs?wait=60"
+
+
+async def test_stop_forgets_the_remote_id(wire, mode):
+    sandboxes = api(mode)
+    wire.ok(RUNNING)
+    wire.ok({"run": {"id": "ex1", "status": "exited"}, "stdout": "", "stderr": ""})
+    await call(sandboxes.exec("sb1", "true"))
+    wire.ok({"id": "sb1"})
+    await call(sandboxes.stop("sb1"))
+    wire.ok({"id": "sb1", "status": "stopped", "remote_id": "rm1"})
+    with pytest.raises(SandboxError, match="stopped, not running"):
+        await call(sandboxes.exec("sb1", "true"))
+
+
+async def test_exec_refuses_a_sandbox_that_is_not_running(wire, mode):
+    wire.ok({"id": "sb1", "status": "stopped", "remote_id": "rm1"})
+    with pytest.raises(SandboxError, match="stopped, not running"):
+        await call(api(mode).exec("sb1", "ls"))
+    assert len(wire.calls) == 1
+
+
+async def test_exec_refuses_a_sandbox_with_no_remote(wire, mode):
+    wire.ok({"id": "sb1", "status": "running"})
+    with pytest.raises(SandboxError, match="no remote yet"):
+        await call(api(mode).exec("sb1", "ls"))
+
+
+# --------------- files ---------------
+
+async def test_list_files_escapes_the_path(wire, mode):
+    wire.ok([{"name": "a b", "kind": "file", "size": 1, "mode": "644"}])
+    res = await call(api(mode).list_files("sb1", "/home/user/a b"))
+    assert res.data[0]["name"] == "a b"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb1/files?path=%2Fhome%2Fuser%2Fa%20b"
+
+
+async def test_read_file_exports_downloads_then_deletes_the_storage_copy(wire, mode):
+    wire.ok({"path": "/bin/x", "file": {"id": "f1", "size": 4},
+             "download_url": "https://store.test/f1?sig=1"})
+    wire.bytes(bytes([0, 255, 10, 128]))
+    wire.ok(None)
+    got = await call(api(mode).read_file("sb1", "/bin/x"))
+    assert got == bytes([0, 255, 10, 128])
+    assert wire.calls[0] == {"method": "POST", "url": f"{BASE}/sandboxes/sb1/files/export",
+                             "body": {"path": "/bin/x"}}
+    assert wire.calls[1] == {"method": "GET", "url": "https://store.test/f1?sig=1", "body": None}
+    assert wire.calls[2]["method"] == "DELETE"
+    assert wire.calls[2]["url"] == f"{BASE}/files/f1"
+
+
+async def test_read_text_file_keeps_a_bom(wire, mode):
+    wire.ok({"path": "/a.txt", "file": {"id": "f1", "size": 8},
+             "download_url": "https://store.test/f1"})
+    wire.bytes("﻿héllo".encode("utf-8"))
+    wire.ok(None)
+    assert await call(api(mode).read_text_file("sb1", "/a.txt")) == "﻿héllo"
+
+
+async def test_a_refused_read_raises_the_api_message(wire, mode):
+    wire.json({"error": {"code": "not_found", "message": "no such path: /nope"}}, status=404)
+    with pytest.raises(APIError, match="no such path"):
+        await call(api(mode).read_file("sb1", "/nope"))
+
+
+async def test_an_export_that_failed_after_the_200_raises_its_problem_body(wire, mode):
+    wire.json({"type": "about:blank", "title": "Conflict", "status": 409,
+               "detail": "/a changed size during the transfer; try again"})
+    with pytest.raises(APIError, match="changed size"):
+        await call(api(mode).export_file("sb1", "/a"))
+
+
+async def test_write_file_uploads_imports_then_deletes_the_storage_copy(wire, mode):
+    wire.ok([{"id": "f9", "upload_url": "https://store.test/put/f9"}])
+    wire.status(200, "OK")
+    wire.ok({"path": "/tmp/a", "file": {"id": "f9", "size": 3}})
+    wire.ok(None)
+    got = await call(api(mode).write_file("sb1", "/tmp/a", bytes([1, 2, 3])))
+    assert got == {"path": "/tmp/a", "file": {"id": "f9", "size": 3}}
+    created = wire.calls[0]["body"]["files"][0]
+    assert created["filename"] == "a"
+    assert created["size"] == 3
+    assert wire.calls[1]["method"] == "PUT"
+    assert wire.calls[1]["url"] == "https://store.test/put/f9"
+    assert wire.calls[1]["body"] == bytes([1, 2, 3])
+    assert wire.calls[2] == {"method": "POST", "url": f"{BASE}/sandboxes/sb1/files/import",
+                             "body": {"path": "/tmp/a", "file_id": "f9"}}
+    assert wire.calls[3]["method"] == "DELETE"
+    assert wire.calls[3]["url"] == f"{BASE}/files/f9"
+
+
+async def test_write_file_deletes_the_storage_copy_when_the_import_fails(wire, mode):
+    wire.ok([{"id": "f9", "upload_url": "https://store.test/put/f9"}])
+    wire.status(200, "OK")
+    message = "the sandbox is not running; start it first"
+    wire.json({"error": {"code": "conflict", "message": message}}, status=409)
+    wire.ok(None)
+    with pytest.raises(APIError, match="not running"):
+        await call(api(mode).write_file("sb1", "/tmp/a", "hi"))
+    assert wire.calls[1]["body"] == b"hi"
+    assert wire.calls[3]["url"] == f"{BASE}/files/f9"
+
+
+async def test_upload_deletes_the_file_record_when_the_put_fails(wire, mode):
+    wire.ok([{"id": "f9", "upload_url": "https://store.test/put/f9"}])
+    wire.status(403, "Forbidden")
+    wire.ok(None)
+    with pytest.raises(RuntimeError, match="Forbidden"):
+        await call(api(mode).write_file("sb1", "/tmp/a", "hi"))
+    assert len(wire.calls) == 3
+    assert wire.calls[2]["method"] == "DELETE"
+    assert wire.calls[2]["url"] == f"{BASE}/files/f9"
+
+
+# The export's storage copy could not be deleted after: nothing is sent.
+async def test_read_file_on_a_bare_api_refuses_before_exporting(wire, mode):
+    with pytest.raises(SandboxError, match="needs the files API"):
+        await call(bare(mode).read_file("sb1", "/etc/hosts"))
+    assert wire.calls == []
+
+
+async def test_write_file_refuses_an_empty_file_before_sending(wire, mode):
+    with pytest.raises(ValueError):
+        await call(api(mode).write_file("sb1", "/tmp/empty", ""))
+    assert wire.calls == []
+
+
+async def test_delete_file(wire, mode):
+    wire.ok(None)
+    await call(api(mode).delete_file("sb1", "/tmp/a"))
+    assert wire.calls[0]["method"] == "DELETE"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb1/files?path=%2Ftmp%2Fa"
+
+
+async def test_limits(wire, mode):
+    wire.ok({
+        "limits": [
+            {"resource": "sandbox_vcpus", "label": "vCPUs", "type": "limit", "usage": 2, "limit": 0,
+             "unlimited": True, "enabled": True, "mode": "block"},
+            {"resource": "sandboxes", "label": "Sandboxes", "type": "limit", "usage": 1, "limit": 5,
+             "unlimited": False, "enabled": True, "mode": "block"},
+        ],
+        "vcpus_per_sandbox": {"default": 2, "max": 8},
+    })
+    res = await call(api(mode).limits())
+    by = {lim["resource"]: lim for lim in res.data["limits"]}
+    assert by["sandboxes"]["limit"] == 5
+    assert by["sandbox_vcpus"]["unlimited"] is True
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/limits"
+
+
+# --------------- the Sandbox handle ---------------
+# Mirrors js/sdk-js src/api/sandbox.test.ts.
+
+def handle_cls(mode: str):
+    return Sandbox if mode == "sync" else AsyncSandbox
+
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+async def created(wire: Wire, mode: str, **kw: Any):
+    wire.ok({**RUNNING, "name": "build"})
+    sb = await call(handle_cls(mode).create(name="build", client=make_client(mode), **kw))
+    wire.calls.clear()
+    return sb
+
+
+EXITED_0 = {"run": {"id": "ex1", "status": "exited", "exit_code": 0}, "stdout": "", "stderr": ""}
+
+
+async def test_create_waits_until_it_runs_with_its_remote(wire, mode):
+    wire.ok({"id": "sb1", "name": "build", "status": "pending"})
+    wire.ok({"id": "sb1", "name": "build", "status": "starting"})
+    wire.ok({**RUNNING, "name": "build"})
+    sb = await call(handle_cls(mode).create(name="build", vcpus=2, memory_mib=4096,
+                                            client=make_client(mode)))
+    assert (sb.id, sb.name, sb.status, sb.remote_id) == ("sb1", "build", "running", "rm1")
+    assert wire.calls[0]["body"] == {"name": "build", "vcpus": 2, "memory_mib": 4096}
+    assert wire.urls()[1:] == [f"{BASE}/sandboxes/sb1", f"{BASE}/sandboxes/sb1"]
+
+
+async def test_create_names_the_sandbox_and_sends_no_handle_options(wire, mode):
+    wire.ok(RUNNING)
+    await call(handle_cls(mode).create(keep=True, timeout=5, client=make_client(mode)))
+    body = wire.calls[0]["body"]
+    assert list(body) == ["name"]
+    assert body["name"].startswith("sandbox-") and len(body["name"]) == len("sandbox-") + 8
+
+
+async def test_create_wait_false_returns_without_polling(wire, mode):
+    wire.ok({"id": "sb1", "status": "pending"})
+    sb = await call(handle_cls(mode).create(wait=False, client=make_client(mode)))
+    assert sb.status == "pending"
+    assert len(wire.calls) == 1
+
+
+async def test_a_sandbox_that_fails_raises_its_reason_and_is_stopped(wire, mode):
+    wire.ok({"id": "sb1", "name": "x", "status": "pending"})
+    wire.ok({"id": "sb1", "name": "x", "status": "failed", "status_reason": "no capacity"})
+    wire.ok({"id": "sb1", "status": "stopped"})
+    with pytest.raises(SandboxError, match="no capacity"):
+        await call(handle_cls(mode).create(name="x", client=make_client(mode)))
+    assert wire.calls[-1]["url"] == f"{BASE}/sandboxes/sb1/stop"
+
+
+async def test_an_api_refusal_is_a_sandbox_error_carrying_the_status(wire, mode):
+    wire.json({"title": "Payment Required", "status": 402, "detail": "no credit"}, status=402)
+    with pytest.raises(SandboxError, match="creating the sandbox: HTTP 402: no credit") as info:
+        await call(handle_cls(mode).create(client=make_client(mode)))
+    assert info.value.status_code == 402
+    assert isinstance(info.value.__cause__, APIError)
+
+
+async def test_uses_inference_api_key_without_a_client(wire, mode, monkeypatch):
+    monkeypatch.setenv("INFERENCE_API_KEY", "env-key")
+    monkeypatch.setenv("INFERENCE_API_BASE_URL", BASE)
+    monkeypatch.setattr(sandbox_mod, "_env_sync", None)
+    monkeypatch.setattr(sandbox_mod, "_env_async", None)
+    wire.ok(RUNNING)
+    sb = await call(handle_cls(mode).get("sb1"))
+    assert sb.id == "sb1"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb1"
+
+
+def test_without_a_key_or_client_says_so(monkeypatch):
+    monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
+    monkeypatch.setattr(sandbox_mod, "_env_sync", None)
+    with pytest.raises(SandboxError, match="INFERENCE_API_KEY"):
+        Sandbox.get("sb1")
+
+
+async def test_get_by_id(wire, mode):
+    wire.ok({**RUNNING, "name": "build"})
+    sb = await call(handle_cls(mode).get("sb1", client=make_client(mode)))
+    assert sb.id == "sb1"
+
+
+async def test_takes_a_sandboxes_api_as_the_client(wire, mode):
+    wire.ok(RUNNING)
+    sb = await call(handle_cls(mode).get("sb1", client=make_client(mode).sandboxes))
+    assert sb.id == "sb1"
+
+
+NOT_FOUND = {"title": "Not Found", "status": 404, "detail": "not found"}
+
+
+def filtered(field_name: str, ref: str) -> Dict[str, Any]:
+    return {"limit": 100, "filters": [{"field": field_name, "operator": "eq", "value": ref}]}
+
+
+async def test_get_falls_back_to_the_name(wire, mode):
+    wire.json(NOT_FOUND, status=404)
+    wire.ok({"items": [{**RUNNING, "name": "build"}], "has_next": False})
+    sb = await call(handle_cls(mode).get("build", client=make_client(mode)))
+    assert sb.id == "sb1"
+    assert wire.calls[1] == {"method": "POST", "url": f"{BASE}/sandboxes/list",
+                             "body": filtered("name", "build")}
+
+
+async def test_get_then_falls_back_to_the_remote_id(wire, mode):
+    wire.json(NOT_FOUND, status=404)
+    wire.ok({"items": [], "has_next": False})
+    wire.ok({"items": [RUNNING], "has_next": False})
+    sb = await call(handle_cls(mode).get("rm1", client=make_client(mode)))
+    assert sb.id == "sb1"
+    assert wire.calls[2]["body"] == filtered("remote_id", "rm1")
+
+
+async def test_get_refuses_a_name_two_sandboxes_share(wire, mode):
+    wire.json(NOT_FOUND, status=404)
+    wire.ok({"items": [{"id": "a", "name": "dup"}, {"id": "b", "name": "dup"}]})
+    with pytest.raises(SandboxError, match="2 sandboxes are named dup; use an id: a, b"):
+        await call(handle_cls(mode).get("dup", client=make_client(mode)))
+
+
+async def test_get_a_miss_is_a_sandbox_error(wire, mode):
+    wire.json(NOT_FOUND, status=404)
+    wire.ok({"items": []})
+    wire.json({"title": "Bad Request", "status": 400, "detail": "unknown field"}, status=400)
+    with pytest.raises(SandboxError, match="no sandbox with id, remote id or name nope") as info:
+        await call(handle_cls(mode).get("nope", client=make_client(mode)))
+    assert info.value.status_code == 404
+
+
+async def test_list_reads_every_page(wire, mode):
+    wire.ok({"items": [{"id": "sb1"}], "next_cursor": "c2", "has_next": True})
+    wire.ok({"items": [{"id": "sb2"}], "has_next": False})
+    sbs = await call(handle_cls(mode).list(client=make_client(mode)))
+    assert [s.id for s in sbs] == ["sb1", "sb2"]
+    assert [c["body"] for c in wire.calls] == [{"cursor": ""}, {"cursor": "c2"}]
+
+
+async def test_run_takes_a_string_through_sh_and_waits(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"run": {"id": "ex1", "status": "exited", "exit_code": 0},
+             "stdout": "2\n", "stderr": ""})
+    r = await call(sb.run("python -c 'print(1+1)'", cwd="/work", env={"CI": "1"}, timeout=1.5,
+                          stdin="x"))
+    assert isinstance(r, Result)
+    assert (r.stdout, r.stderr, r.exit_code, r.ok, r.timed_out) == ("2\n", "", 0, True, False)
+    assert r.check() is r
+    assert wire.calls == [{
+        "method": "POST",
+        "url": f"{BASE}/remotes/rm1/execs?wait=60",
+        "body": {"command": "sh", "args": ["-c", "python -c 'print(1+1)'"], "cwd": "/work",
+                 "env": ["CI=1"], "stdin": "x", "timeout_ms": 1500},
+    }]
+
+
+async def test_run_takes_a_list_as_given(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok(EXITED_0)
+    await call(sb.run(["ls", "-la"]))
+    assert wire.calls[0]["body"] == {"command": "ls", "args": ["-la"]}
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_run_refuses_a_timeout_that_is_not_above_0(wire, mode, timeout):
+    sb = await created(wire, mode)
+    with pytest.raises(SandboxError, match="timeout is seconds above 0"):
+        await call(sb.run("ls", timeout=timeout))
+    assert wire.calls == []
+
+
+async def test_a_failing_command_check_raises_command_error_with_the_result(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"run": {"id": "ex1", "status": "exited", "exit_code": 2}, "stdout": "",
+             "stderr": "a\nb\nc\nd\ne\nf\nboom\n"})
+    r = await call(sb.run("false"))
+    assert (r.ok, r.exit_code) == (False, 2)
+    with pytest.raises(CommandError, match="command exited with code 2: c\nd\ne\nf\nboom") as info:
+        r.check()
+    assert info.value.result is r
+    assert isinstance(info.value, SandboxError)
+
+
+async def test_a_killed_command_has_exit_code_minus_1(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"run": {"id": "ex1", "status": "killed", "timed_out": True}, "stdout": "",
+             "stderr": ""})
+    r = await call(sb.run("sleep 9", timeout=1))
+    assert (r.exit_code, r.ok, r.timed_out) == (-1, False, True)
+    with pytest.raises(CommandError, match="command timed out"):
+        r.check()
+
+
+async def test_run_follows_a_command_that_outlives_the_wait(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"run": {"id": "ex1", "status": "running"}, "stdout": "a", "stderr": ""})
+    wire.ok({"id": "ex1", "status": "running"})
+    wire.ok({"id": "ex1", "status": "exited", "exit_code": 0})
+    wire.ok([{"seq": 1, "stream": "stdout", "data": b64("all ")},
+             {"seq": 2, "stream": "stderr", "data": b64("warn")}])
+    wire.ok([{"seq": 3, "stream": "stdout", "data": b64("of it")}])
+    wire.ok([])
+    r = await call(sb.run("make"))
+    assert (r.stdout, r.stderr, r.ok) == ("all of it", "warn", True)
+    assert wire.urls()[1:] == [
+        f"{BASE}/execs/ex1", f"{BASE}/execs/ex1",
+        f"{BASE}/execs/ex1/output?after_seq=0", f"{BASE}/execs/ex1/output?after_seq=2",
+        f"{BASE}/execs/ex1/output?after_seq=3",
+    ]
+
+
+async def test_run_waits_for_a_sandbox_that_is_still_starting(wire, mode):
+    wire.ok({"id": "sb1", "status": "starting"})
+    sb = await call(handle_cls(mode).get("sb1", client=make_client(mode)))
+    wire.ok({"id": "sb1", "status": "starting"})
+    wire.ok(RUNNING)
+    wire.ok(EXITED_0)
+    assert (await call(sb.run("true"))).ok
+    assert wire.calls[-1]["url"] == f"{BASE}/remotes/rm1/execs?wait=60"
+
+
+async def test_run_retries_while_the_remote_is_still_connecting(wire, mode):
+    sb = await created(wire, mode)
+    conflict = {"title": "Conflict", "status": 409, "detail": "the remote is not connected"}
+    wire.json(conflict, status=409)
+    wire.ok(RUNNING)  # the API's own look-up after the kept remote's 409
+    wire.json(conflict, status=409)
+    wire.ok(RUNNING)  # the handle's refresh
+    wire.ok({**EXITED_0, "stdout": "ok"})
+    assert (await call(sb.run("true"))).stdout == "ok"
+
+
+async def test_run_refuses_a_stopped_sandbox(wire, mode):
+    wire.ok({"id": "sb1", "name": "dev", "status": "stopped", "desired_state": "stopped"})
+    sb = await call(handle_cls(mode).get("sb1", client=make_client(mode)))
+    wire.ok({"id": "sb1", "name": "dev", "status": "stopped", "desired_state": "stopped"})
+    with pytest.raises(SandboxError, match="sandbox dev is stopped; start\\(\\) starts it"):
+        await call(sb.run("ls"))
+
+
+async def background(wire: Wire, mode: str):
+    sb = await created(wire, mode)
+    wire.ok({"id": "ex1", "status": "pending"})
+    p = await call(sb.run("npm run dev", background=True))
+    wire.calls.clear()
+    return p
+
+
+async def test_background_starts_without_waiting_and_returns_a_process(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"id": "ex1", "status": "pending"})
+    p = await call(sb.run("npm run dev", background=True))
+    assert p.id == "ex1"
+    assert wire.calls[0]["url"] == f"{BASE}/remotes/rm1/execs"
+
+
+async def test_output_streams_in_order_until_the_run_ends(wire, mode):
+    p = await background(wire, mode)
+    euro = "€".encode()
+    first = base64.b64encode(b"ready " + euro[:1]).decode()
+    wire.ok([{"seq": 1, "stream": "stdout", "data": first}])
+    wire.ok([])
+    wire.ok({"id": "ex1", "status": "running"})
+    wire.ok([{"seq": 2, "stream": "stdout", "data": base64.b64encode(euro[1:] + b"\n").decode()},
+             {"seq": 3, "stream": "stderr", "data": b64("warn\n")}])
+    wire.ok([])
+    wire.ok({"id": "ex1", "status": "killed"})
+    wire.ok([{"seq": 4, "stream": "stdout", "data": b64("bye")}])
+    chunks = await collect(p.output())
+    assert [(c.stream, c.text) for c in chunks] == [
+        ("stdout", "ready "), ("stdout", "€\n"), ("stderr", "warn\n"), ("stdout", "bye"),
+    ]
+    assert wire.urls() == [
+        f"{BASE}/execs/ex1/output?after_seq=0", f"{BASE}/execs/ex1/output?after_seq=1",
+        f"{BASE}/execs/ex1", f"{BASE}/execs/ex1/output?after_seq=1",
+        f"{BASE}/execs/ex1/output?after_seq=3", f"{BASE}/execs/ex1",
+        f"{BASE}/execs/ex1/output?after_seq=3",
+    ]
+
+
+async def test_kill_signals_the_run(wire, mode):
+    p = await background(wire, mode)
+    wire.json({"ok": True})
+    await call(p.kill())
+    assert wire.calls == [{"method": "POST", "url": f"{BASE}/execs/ex1/signal", "body": None}]
+
+
+async def test_wait_returns_the_result(wire, mode):
+    p = await background(wire, mode)
+    wire.ok({"id": "ex1", "status": "running"})
+    wire.ok({"id": "ex1", "status": "killed"})
+    wire.ok([{"seq": 1, "stream": "stdout", "data": b64("bye")}])
+    wire.ok([])
+    r = await call(p.wait())
+    assert (r.stdout, r.exit_code, r.ok) == ("bye", -1, False)
+
+
+async def test_files_write_text_through_storage(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok([{"id": "f9", "upload_url": "https://store.test/put/f9"}])
+    wire.status(200)
+    wire.ok({"path": "/work/a.py", "file": {"id": "f9", "size": 11}})
+    wire.ok(None)
+    assert await call(sb.files.write("/work/a.py", "print('hi')")) is None
+    assert wire.calls[1]["body"] == b"print('hi')"
+    assert wire.calls[2]["url"] == f"{BASE}/sandboxes/sb1/files/import"
+
+
+async def test_files_write_an_empty_file_with_a_command(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok(EXITED_0)
+    await call(sb.files.write("/work/empty", ""))
+    assert wire.calls == [{
+        "method": "POST",
+        "url": f"{BASE}/remotes/rm1/execs?wait=60",
+        "body": {"command": "sh", "args": ["-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "sh",
+                                           "/work/empty"]},
+    }]
+
+
+async def test_files_read_bytes_and_text(wire, mode):
+    sb = await created(wire, mode)
+    for _ in range(2):
+        wire.ok({"path": "/a", "file": {"id": "f1"}, "download_url": "https://store.test/f1"})
+        wire.bytes("héllo".encode())
+        wire.ok(None)
+    assert await call(sb.files.read("/a")) == "héllo".encode()
+    assert await call(sb.files.read_text("/a")) == "héllo"
+
+
+async def test_files_list_and_delete(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok([{"name": "a.py", "kind": "file", "size": 11, "mode": "644"}])
+    assert (await call(sb.files.list("/work")))[0]["name"] == "a.py"
+    wire.ok(None)
+    await call(sb.files.delete("/work/a.py"))
+    assert wire.calls[-1]["method"] == "DELETE"
+    assert wire.calls[-1]["url"] == f"{BASE}/sandboxes/sb1/files?path=%2Fwork%2Fa.py"
+
+
+async def test_files_a_refused_read_is_a_sandbox_error(wire, mode):
+    sb = await created(wire, mode)
+    wire.json({"title": "Not Found", "status": 404, "detail": "no such path: /nope"}, status=404)
+    with pytest.raises(SandboxError, match="reading /nope: HTTP 404: no such path") as info:
+        await call(sb.files.read("/nope"))
+    assert info.value.status_code == 404
+
+
+async def test_stop_start_waits_refresh_delete(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await call(sb.stop())
+    assert sb.status == "stopping"
+    wire.ok({"id": "sb1", "status": "pending", "desired_state": "running"})
+    wire.ok(RUNNING)
+    await call(sb.start())
+    assert sb.status == "running"
+    wire.ok({**RUNNING, "name": "renamed"})
+    assert (await call(sb.refresh())).name == "renamed"
+    wire.status(204)
+    await call(sb.delete())
+    assert [(c["method"], c["url"]) for c in wire.calls] == [
+        ("POST", f"{BASE}/sandboxes/sb1/stop"),
+        ("POST", f"{BASE}/sandboxes/sb1/start"),
+        ("GET", f"{BASE}/sandboxes/sb1"),
+        ("GET", f"{BASE}/sandboxes/sb1"),
+        ("DELETE", f"{BASE}/sandboxes/sb1"),
+    ]
+
+
+async def enter_exit(sb: Any, body=None):
+    if isinstance(sb, Sandbox):
+        with sb:
+            if body:
+                body()
+    else:
+        async with sb:
+            if body:
+                body()
+
+
+async def test_context_exit_stops_it(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await enter_exit(sb)
+    assert wire.calls[-1]["url"] == f"{BASE}/sandboxes/sb1/stop"
+    assert sb.status == "stopping"
+
+
+async def test_context_exit_stops_a_got_handle_too(wire, mode):
+    wire.ok(RUNNING)
+    sb = await call(handle_cls(mode).get("sb1", client=make_client(mode)))
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await enter_exit(sb)
+    assert wire.calls[-1]["url"] == f"{BASE}/sandboxes/sb1/stop"
+
+
+async def test_keep_leaves_it_running(wire, mode):
+    sb = await created(wire, mode, keep=True)
+    await enter_exit(sb)
+    assert wire.calls == []
+
+
+async def test_a_deleted_sandbox_is_not_stopped_on_exit(wire, mode):
+    sb = await created(wire, mode)
+    wire.status(204)
+    await call(sb.delete())
+    await enter_exit(sb)
+    assert len(wire.calls) == 1
+
+
+async def test_context_exit_keeps_the_body_error_when_stop_fails(wire, mode):
+    sb = await created(wire, mode)
+
+    def body():
+        wire.json({"title": "x", "status": 500, "detail": "stop failed"}, status=500)
+        raise KeyError("body")
+
+    with pytest.raises(KeyError):
+        await enter_exit(sb, body)
+
+
+async def test_async_with_await_create(wire):
+    wire.ok(RUNNING)
+    async with await AsyncSandbox.create(client=make_client("async")) as sb:
+        wire.ok(EXITED_0)
+        assert (await sb.run("true")).ok
+        wire.ok({"id": "sb1", "status": "stopping"})
+    assert wire.calls[-1]["url"] == f"{BASE}/sandboxes/sb1/stop"
+
+
+def test_client_wires_sandboxes_with_files():
+    c = Inference(api_key="k")
+    assert isinstance(c.sandboxes, SandboxesAPI)
+    assert c.sandboxes._files is c.files
+    ac = AsyncInference(api_key="k")
+    assert isinstance(ac.sandboxes, AsyncSandboxesAPI)
+    assert ac.sandboxes._files is ac.files

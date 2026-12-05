@@ -87,6 +87,8 @@ if TYPE_CHECKING:
         AsyncSessionHandle,
         SocketsAPI,
         AsyncSocketsAPI,
+        SandboxesAPI,
+        AsyncSandboxesAPI,
     )
     from .live import AsyncLiveSession
 class TaskStream(AbstractContextManager['TaskStream']):
@@ -561,12 +563,13 @@ class Inference:
             self._sse_read_bytes = 8192  # Default to 8KB chunks on error
 
         # Initialize namespaced APIs
-        from .api import TasksAPI, FilesAPI, AgentsAPI, SessionsAPI, SocketsAPI
+        from .api import TasksAPI, FilesAPI, AgentsAPI, SessionsAPI, SocketsAPI, SandboxesAPI
         self._tasks = TasksAPI(self)
         self._files = FilesAPI(self)
         self._agents = AgentsAPI(self)
         self._sessions = SessionsAPI(self)
         self._sockets = SocketsAPI(self)
+        self._sandboxes = SandboxesAPI(self, self._files)
 
     @property
     def tasks(self) -> "TasksAPI":
@@ -592,6 +595,11 @@ class Inference:
     def sockets(self) -> "SocketsAPI":
         """Sockets API namespace (HTTP only; dialling needs AsyncInference)."""
         return self._sockets
+
+    @property
+    def sandboxes(self) -> "SandboxesAPI":
+        """Sandboxes API namespace, by id (``Sandbox`` is the handle on top)."""
+        return self._sandboxes
 
     # --------------- HTTP helpers ---------------
     def _headers(self) -> Dict[str, str]:
@@ -650,6 +658,12 @@ class Inference:
 
         if resp.status_code == 204:
             return Response(None)
+
+        # A held request (exec wait, file import/export) answers 200 before its
+        # outcome; when it fails, the body under that 200 is a problem.
+        held_status = _problem_status(payload)
+        if held_status is not None:
+            raise APIError(held_status, _error_detail(payload, response_text), response_text)
 
         # V3 envelope: unwrap {"data": <dto>, "messages": [...]}
         if isinstance(payload, dict) and "data" in payload:
@@ -865,6 +879,11 @@ class Inference:
         requests = _require_requests()
         put_resp = requests.put(upload_url, data=raw_bytes, headers={"Content-Type": content_type})
         if not (200 <= put_resp.status_code < 300):
+            # The record was counted at its size and holds nothing: drop it.
+            try:
+                self._request("delete", f"/files/{file_obj['id']}")
+            except Exception:
+                pass
             raise RuntimeError(f"Failed to upload file content: {put_resp.reason}")
         return file_obj
 
@@ -1168,12 +1187,16 @@ class AsyncInference:
         self._on_message = on_message
 
         # Initialize namespaced APIs
-        from .api import AsyncTasksAPI, AsyncFilesAPI, AsyncAgentsAPI, AsyncSessionsAPI, AsyncSocketsAPI
+        from .api import (
+            AsyncTasksAPI, AsyncFilesAPI, AsyncAgentsAPI, AsyncSessionsAPI, AsyncSocketsAPI,
+            AsyncSandboxesAPI,
+        )
         self._tasks = AsyncTasksAPI(self)
         self._files = AsyncFilesAPI(self)
         self._agents = AsyncAgentsAPI(self)
         self._sessions = AsyncSessionsAPI(self)
         self._sockets = AsyncSocketsAPI(self)
+        self._sandboxes = AsyncSandboxesAPI(self, self._files)
 
     @property
     def tasks(self) -> "AsyncTasksAPI":
@@ -1199,6 +1222,11 @@ class AsyncInference:
     def sockets(self) -> "AsyncSocketsAPI":
         """Sockets API namespace: the duplex connection of a stream task."""
         return self._sockets
+
+    @property
+    def sandboxes(self) -> "AsyncSandboxesAPI":
+        """Sandboxes API namespace, by id (``AsyncSandbox`` is the handle on top)."""
+        return self._sandboxes
 
     async def live(self, params: Dict[str, Any], **open_kwargs: Any) -> "tuple[Dict[str, Any], AsyncLiveSession]":
         """Start a stream function and open its socket. The task runs until
@@ -1285,6 +1313,12 @@ class AsyncInference:
 
                 if resp.status == 204:
                     return Response(None)
+
+                # A held request answers 200 before its outcome; a failure is a problem under it.
+                held_status = _problem_status(payload)
+                if held_status is not None:
+                    detail = _error_detail(payload, response_text)
+                    raise APIError(held_status, detail, response_text)
 
                 # V3 envelope: unwrap {"data": <dto>, "messages": [...]}
                 if isinstance(payload, dict) and "data" in payload:
@@ -1546,8 +1580,15 @@ class AsyncInference:
         timeout_cfg = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
             async with session.put(upload_url, data=raw_bytes, headers={"Content-Type": content_type}) as resp:
-                if resp.status // 100 != 2:
-                    raise RuntimeError(f"Failed to upload file content: {resp.reason}")
+                put_ok = resp.status // 100 == 2
+                put_reason = "" if put_ok else resp.reason
+        if not put_ok:
+            # The record was counted at its size and holds nothing: drop it.
+            try:
+                await self._request("delete", f"/files/{file_obj['id']}")
+            except Exception:
+                pass
+            raise RuntimeError(f"Failed to upload file content: {put_reason}")
         return file_obj
 
     # --------------- Helpers ---------------
@@ -1730,6 +1771,29 @@ class AsyncInference:
             raise RuntimeError("Failed to create session: no session_id returned")
         return AsyncSessionHandle(self, app, session_id)
 # --------------- small async utilities ---------------
+def _problem_status(payload: Any) -> Optional[int]:
+    """The status of a problem+json body (RFC 9457): a dict with an int
+    ``status`` of 400 or more and a ``title``, ``detail`` or ``type``."""
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    if not isinstance(status, int) or isinstance(status, bool) or status < 400:
+        return None
+    if not any(isinstance(payload.get(k), str) for k in ("title", "detail", "type")):
+        return None
+    return status
+
+
+def _error_detail(payload: Any, response_text: str) -> str:
+    """The message of a problem body: its detail, else its title."""
+    if isinstance(payload, dict):
+        for key in ("detail", "title", "message"):
+            if payload.get(key):
+                return payload[key]
+        return json.dumps(payload)
+    return response_text[:500] if response_text else "Request failed"
+
+
 async def _async_sleep(seconds: float) -> None:
     import asyncio
 
