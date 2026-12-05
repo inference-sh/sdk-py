@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Union, TYPE_CHECKING
 
+from ..models.response import Response
+
 if TYPE_CHECKING:
     from ..client import Inference, AsyncInference, UploadFileOptions
 
@@ -45,6 +47,14 @@ class FilesAPI:
         """
         return self._client.upload_file(data, options)
 
+    def delete(self, file_id: str) -> Response:
+        """Delete a file.
+
+        Args:
+            file_id: The ID of the file to delete
+        """
+        return self._client._request("delete", f"/files/{file_id}")
+
 
 class AsyncFilesAPI:
     """Asynchronous Files API.
@@ -71,3 +81,10 @@ class AsyncFilesAPI:
         See FilesAPI.upload for full documentation.
         """
         return await self._client.upload_file(data, options)
+
+    async def delete(self, file_id: str) -> Response:
+        """Delete a file.
+
+        See FilesAPI.delete for full documentation.
+        """
+        return await self._client._request("delete", f"/files/{file_id}")

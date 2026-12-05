@@ -1,0 +1,636 @@
+"""Sandboxes API - namespaced sandbox operations, by id.
+
+A sandbox is a box on one of our engines that runs belt and connects back as
+a remote. The owner sets what it should be (running, stopped, deleted);
+start, stop and delete answer at once and the status follows.
+
+``inferencesh.Sandbox`` is the handle built on this layer.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List, Literal, Optional, Union, TYPE_CHECKING
+from typing import TypedDict
+from urllib.parse import quote
+
+from ..models.errors import APIError
+from ..models.response import Response
+from ..types import (
+    CreateSandboxRequest,
+    CursorListRequest,
+    SandboxDTO,
+    SandboxFileTransferDTO,
+)
+
+if TYPE_CHECKING:
+    from ..client import Inference, AsyncInference
+    from .files import FilesAPI, AsyncFilesAPI
+
+
+# TODO(models): use the generated types once the models release carries them
+# (go/models has ExecRunDTO and ExecRunWaitDTO; the SDK output does not yet).
+
+class SandboxExecRun(TypedDict, total=False):
+    """One command run on a remote (the API's ExecRunDTO, the fields read here)."""
+
+    id: str
+    status: Literal["queued", "pending", "running", "exited", "killed", "denied"]
+    exit_code: Optional[int]
+    timed_out: bool
+    error: Optional[str]
+    # The seq of the last output chunk kept.
+    last_seq: int
+    # The run printed more than its output budget; the chunks past it were not kept.
+    output_truncated: bool
+
+
+class SandboxExecOutput(TypedDict, total=False):
+    """One chunk of a run's output (the API's ExecRunOutputDTO)."""
+
+    id: str
+    exec_run_id: str
+    # Chunks are numbered from 1, in the order the command wrote them.
+    seq: int
+    stream: Literal["stdout", "stderr"]
+    # The bytes, base64.
+    data: str
+    created_at: str
+
+
+class SandboxExecResult(TypedDict):
+    """The result of ``exec``: the run, and the last MiB of each stream.
+
+    ``done`` is False when the command was still running when the wait ran
+    out; it keeps running. It is read from ``run["status"]`` (the API answers
+    no ``done``).
+    """
+
+    run: SandboxExecRun
+    done: bool
+    stdout: str
+    stderr: str
+
+
+class SandboxError(RuntimeError):
+    """Any failure of the sandbox handle (``Sandbox``), and the checks of this
+    API (not running, no remote yet). This API's HTTP refusals stay
+    ``APIError``; the handle wraps them, keeping it as ``__cause__``.
+
+    Attributes:
+        status_code: The HTTP status, when the API refused the call.
+    """
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+#: A run's statuses once it has finished.
+EXEC_RUN_FINISHED = frozenset({"exited", "killed", "denied"})
+
+#: The longest ``wait_seconds`` the API holds a request.
+EXEC_WAIT_MAX = 600
+
+# The request timeout of a held import or export: the API answers when the
+# box is done, with no bound of its own here.
+_TRANSFER_TIMEOUT = 15 * 60
+
+
+def _q(value: str) -> str:
+    return quote(value, safe="")
+
+
+def _files_path(sandbox_id: str) -> str:
+    return f"/sandboxes/{_q(sandbox_id)}/files"
+
+
+def _check_wait(wait: Any) -> int:
+    # 0 would answer the bare run, not a result: the API waits only for 1 or more.
+    whole = isinstance(wait, int) or (isinstance(wait, float) and wait.is_integer())
+    if isinstance(wait, bool) or not whole or wait < 1 or wait > EXEC_WAIT_MAX:
+        raise ValueError(f"wait_seconds is whole seconds from 1 to {EXEC_WAIT_MAX}, not {wait!r}")
+    return int(wait)
+
+
+def _exec_body(
+    command: str,
+    args: Optional[List[str]],
+    cwd: Optional[str],
+    env: Optional[List[str]],
+    timeout_ms: Optional[int],
+    stdin: Optional[str] = None,
+) -> Dict[str, Any]:
+    body = {
+        "command": command,
+        "args": args,
+        "cwd": cwd,
+        "env": env,
+        "timeout_ms": timeout_ms,
+        "stdin": stdin,
+    }
+    return {k: v for k, v in body.items() if v is not None}
+
+
+def _with_done(data: Dict[str, Any]) -> SandboxExecResult:
+    run = data.get("run") or {}
+    return {
+        "run": run,  # type: ignore[typeddict-item]
+        "done": run.get("status") in EXEC_RUN_FINISHED,
+        "stdout": data.get("stdout", ""),
+        "stderr": data.get("stderr", ""),
+    }
+
+
+def _remote_gone(err: Exception) -> bool:
+    return isinstance(err, APIError) and err.status_code in (404, 409)
+
+
+def _running_remote(sandbox_id: str, sandbox: SandboxDTO) -> str:
+    status = sandbox.get("status")
+    if status != "running":
+        raise SandboxError(f"sandbox {sandbox_id} is {status}, not running; start it first")
+    remote_id = sandbox.get("remote_id")
+    if not remote_id:
+        raise SandboxError(f"sandbox {sandbox_id} has no remote yet; wait until it is running")
+    return remote_id
+
+
+def _upload_name(path: str) -> str:
+    return os.path.basename(path) or "file"
+
+
+def _content_bytes(path: str, content: Union[bytes, bytearray, memoryview, str]) -> bytes:
+    data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    if not data:
+        raise ValueError(f"{path}: an empty file is not uploaded; make it with exec('touch')")
+    return data
+
+
+class SandboxesAPI:
+    """Synchronous Sandboxes API.
+
+    Example:
+        ```python
+        client = inference(api_key="...")
+
+        sb = client.sandboxes.create({"name": "dev", "vcpus": 2}).data
+        res = client.sandboxes.exec(sb["id"], "uname", args=["-a"])
+        print(res["stdout"])
+        client.sandboxes.write_file(sb["id"], "/work/a.txt", "hello")
+        client.sandboxes.stop(sb["id"])
+        ```
+    """
+
+    def __init__(self, client: "Inference", files: Optional["FilesAPI"] = None) -> None:
+        self._client = client
+        # files uploads and deletes the storage copy write_file and read_file move bytes through.
+        self._files = files
+        # Each sandbox's remote id, as exec last found it.
+        self._remote_ids: Dict[str, str] = {}
+
+    def list(self, params: Optional[CursorListRequest] = None) -> Response:
+        """List the caller's sandboxes with cursor-based pagination.
+
+        Returns:
+            Response wrapping a CursorListResponse of SandboxDTO
+        """
+        return self._client._request("post", "/sandboxes/list", data=params)  # type: ignore
+
+    def get(self, sandbox_id: str) -> Response:
+        """Get a sandbox by ID (Response wrapping a SandboxDTO)."""
+        return self._client._request("get", f"/sandboxes/{sandbox_id}")
+
+    def create(self, data: CreateSandboxRequest) -> Response:
+        """Create a sandbox. Sizes left out take the defaults; it starts on its own."""
+        return self._client._request("post", "/sandboxes", data=data)  # type: ignore[arg-type]
+
+    def start(self, sandbox_id: str) -> Response:
+        """Start a stopped sandbox. Its disk is new; its remote is the same."""
+        return self._client._request("post", f"/sandboxes/{sandbox_id}/start")
+
+    def stop(self, sandbox_id: str) -> Response:
+        """Stop a sandbox. The record and its remote stay."""
+        self._remote_ids.pop(sandbox_id, None)
+        return self._client._request("post", f"/sandboxes/{sandbox_id}/stop")
+
+    def delete(self, sandbox_id: str) -> Response:
+        """Stop a sandbox, then remove the record and its remote."""
+        self._remote_ids.pop(sandbox_id, None)
+        return self._client._request("delete", f"/sandboxes/{sandbox_id}")
+
+    def exec(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[List[str]] = None,
+        timeout_ms: Optional[int] = None,
+        stdin: Optional[str] = None,
+        wait_seconds: int = 60,
+    ) -> SandboxExecResult:
+        """Run a command on a running sandbox and wait for it.
+
+        The command runs as given, not through a shell.
+
+        Args:
+            sandbox_id: The sandbox
+            command: The program to run
+            args: Its arguments
+            cwd: The directory to run it in
+            env: KEY=VALUE entries
+            timeout_ms: Kill the command after this long
+            stdin: Written to the command's standard input, which is then closed
+            wait_seconds: How long to wait for it to finish, whole seconds
+                from 1 to 600 (default 60)
+
+        Returns:
+            The run with the last MiB of stdout and stderr; ``done`` is False
+            when it is still running.
+        """
+        wait = _check_wait(wait_seconds)
+        body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
+        return _with_done(self._dispatch(sandbox_id, body, wait).data)
+
+    def start_exec(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[List[str]] = None,
+        timeout_ms: Optional[int] = None,
+        stdin: Optional[str] = None,
+    ) -> SandboxExecRun:
+        """Start a command on a running sandbox and return its run at once.
+        Follow it with ``get_exec`` and ``exec_output``; end it with ``kill_exec``."""
+        body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
+        return self._dispatch(sandbox_id, body, 0).data
+
+    def get_exec(self, run_id: str) -> SandboxExecRun:
+        """A run by its id: its status and, once it has ended, its exit code."""
+        return self._client._request("get", f"/execs/{_q(run_id)}").data
+
+    def exec_output(self, run_id: str, after_seq: int = 0) -> List[SandboxExecOutput]:
+        """A run's output chunks after seq ``after_seq`` (0 for all), in order,
+        at most 2000 per call."""
+        res = self._client._request(
+            "get", f"/execs/{_q(run_id)}/output", params={"after_seq": after_seq}
+        )
+        return res.data or []
+
+    def kill_exec(self, run_id: str) -> None:
+        """Kill a running command."""
+        self._client._request("post", f"/execs/{_q(run_id)}/signal")
+
+    def _remember_remote(self, sandbox_id: str, remote_id: str) -> None:
+        """Keep a remote id the caller already read, so the next exec does not look it up."""
+        self._remote_ids[sandbox_id] = remote_id
+
+    def _dispatch(self, sandbox_id: str, body: Dict[str, Any], wait: int) -> Response:
+        """POST the exec to the sandbox's remote; wait 0 answers the bare run."""
+        def run(remote_id: str) -> Response:
+            return self._client._request(
+                "post",
+                f"/remotes/{_q(remote_id)}/execs",
+                params={"wait": wait} if wait else None,
+                data=body,
+                timeout=wait + 30,
+            )
+
+        cached = self._remote_ids.get(sandbox_id)
+        if cached:
+            try:
+                return run(cached)
+            except Exception as err:
+                # The remote went away or is not connected: look the sandbox up again.
+                if not _remote_gone(err):
+                    raise
+                self._remote_ids.pop(sandbox_id, None)
+        return run(self._remote_id(sandbox_id))
+
+    def _remote_id(self, sandbox_id: str) -> str:
+        """The remote of a running sandbox, looked up and kept for the next exec."""
+        remote_id = _running_remote(sandbox_id, self.get(sandbox_id).data)
+        self._remote_ids[sandbox_id] = remote_id
+        return remote_id
+
+    def list_files(self, sandbox_id: str, path: str) -> Response:
+        """List the directory at an absolute path on a running sandbox.
+
+        Returns:
+            Response wrapping a list of SandboxFileEntry
+        """
+        return self._client._request("get", _files_path(sandbox_id), params={"path": path})
+
+    def delete_file(self, sandbox_id: str, path: str) -> None:
+        """Delete a file (not a directory) on a running sandbox."""
+        self._client._request("delete", _files_path(sandbox_id), params={"path": path})
+
+    def import_file(self, sandbox_id: str, path: str, file_id: str) -> SandboxFileTransferDTO:
+        """Have a running sandbox download a platform file (see ``files.upload``)
+        to an absolute path. The bytes go from storage to the box directly."""
+        res = self._client._request(
+            "post",
+            f"{_files_path(sandbox_id)}/import",
+            data={"path": path, "file_id": file_id},
+            timeout=_TRANSFER_TIMEOUT,
+        )
+        return res.data
+
+    def export_file(self, sandbox_id: str, path: str) -> SandboxFileTransferDTO:
+        """Have a running sandbox upload the file at an absolute path into a new
+        platform file of yours; ``download_url`` fetches it for 15 minutes."""
+        res = self._client._request(
+            "post",
+            f"{_files_path(sandbox_id)}/export",
+            data={"path": path},
+            timeout=_TRANSFER_TIMEOUT,
+        )
+        return res.data
+
+    def read_file(self, sandbox_id: str, path: str) -> bytes:
+        """Read a file from a running sandbox. It goes through your file
+        storage (an export, then a download); the storage copy is deleted after."""
+        # Without it the export's storage copy could not be deleted after.
+        if self._files is None:
+            raise SandboxError(
+                "read_file needs the files API: use the client's sandboxes, not a bare SandboxesAPI"
+            )
+        files = self._files
+        t = self.export_file(sandbox_id, path)
+        try:
+            url = t.get("download_url")
+            if not url:
+                raise SandboxError(f"the export of {path} returned no download URL")
+            from ..client import _require_requests
+
+            resp = _require_requests().get(url, timeout=_TRANSFER_TIMEOUT)
+            if not resp.ok:
+                raise SandboxError(f"downloading {path} from storage: HTTP {resp.status_code}")
+            return resp.content
+        finally:
+            file_id = (t.get("file") or {}).get("id")
+            if file_id:
+                try:
+                    files.delete(file_id)
+                except Exception:
+                    pass
+
+    def read_text_file(self, sandbox_id: str, path: str) -> str:
+        """Read a UTF-8 text file from a running sandbox; a leading BOM is kept."""
+        return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
+
+    def write_file(
+        self,
+        sandbox_id: str,
+        path: str,
+        content: Union[bytes, bytearray, memoryview, str],
+    ) -> SandboxFileTransferDTO:
+        """Write a file on a running sandbox, making its directory.
+
+        It goes through your file storage (an upload, then an import), so it
+        can be as large as one upload; the storage copy is deleted after.
+        Storage takes no empty upload: make an empty file with ``exec`` (``touch``).
+        """
+        if self._files is None:
+            raise SandboxError(
+                "write_file needs the files API: use the client's sandboxes, "
+                "not a bare SandboxesAPI"
+            )
+        data = _content_bytes(path, content)
+        from ..client import UploadFileOptions
+
+        file = self._files.upload(data, UploadFileOptions(filename=_upload_name(path)))
+        try:
+            return self.import_file(sandbox_id, path, file["id"])
+        finally:
+            try:
+                self._files.delete(file["id"])
+            except Exception:
+                pass
+
+    def limits(self) -> Response:
+        """What the team may run now, and the sizes one sandbox may ask for.
+
+        Returns:
+            Response wrapping a SandboxLimitsDTO: ``limits`` (``sandboxes`` and
+            every sandbox_* limit, each a ResourceUsage) and the size ranges.
+        """
+        return self._client._request("get", "/sandboxes/limits")
+
+
+class AsyncSandboxesAPI:
+    """Asynchronous Sandboxes API.
+
+    Example:
+        ```python
+        client = async_inference(api_key="...")
+
+        sb = (await client.sandboxes.create({"name": "dev"})).data
+        res = await client.sandboxes.exec(sb["id"], "ls", args=["-la"])
+        ```
+    """
+
+    def __init__(self, client: "AsyncInference", files: Optional["AsyncFilesAPI"] = None) -> None:
+        self._client = client
+        self._files = files
+        self._remote_ids: Dict[str, str] = {}
+
+    async def list(self, params: Optional[CursorListRequest] = None) -> Response:
+        """See SandboxesAPI.list."""
+        return await self._client._request("post", "/sandboxes/list", data=params)  # type: ignore
+
+    async def get(self, sandbox_id: str) -> Response:
+        """See SandboxesAPI.get."""
+        return await self._client._request("get", f"/sandboxes/{sandbox_id}")
+
+    async def create(self, data: CreateSandboxRequest) -> Response:
+        """See SandboxesAPI.create."""
+        return await self._client._request("post", "/sandboxes", data=data)  # type: ignore
+
+    async def start(self, sandbox_id: str) -> Response:
+        """See SandboxesAPI.start."""
+        return await self._client._request("post", f"/sandboxes/{sandbox_id}/start")
+
+    async def stop(self, sandbox_id: str) -> Response:
+        """See SandboxesAPI.stop."""
+        self._remote_ids.pop(sandbox_id, None)
+        return await self._client._request("post", f"/sandboxes/{sandbox_id}/stop")
+
+    async def delete(self, sandbox_id: str) -> Response:
+        """See SandboxesAPI.delete."""
+        self._remote_ids.pop(sandbox_id, None)
+        return await self._client._request("delete", f"/sandboxes/{sandbox_id}")
+
+    async def exec(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[List[str]] = None,
+        timeout_ms: Optional[int] = None,
+        stdin: Optional[str] = None,
+        wait_seconds: int = 60,
+    ) -> SandboxExecResult:
+        """See SandboxesAPI.exec."""
+        wait = _check_wait(wait_seconds)
+        body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
+        return _with_done((await self._dispatch(sandbox_id, body, wait)).data)
+
+    async def start_exec(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: Optional[List[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[List[str]] = None,
+        timeout_ms: Optional[int] = None,
+        stdin: Optional[str] = None,
+    ) -> SandboxExecRun:
+        """See SandboxesAPI.start_exec."""
+        body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
+        return (await self._dispatch(sandbox_id, body, 0)).data
+
+    async def get_exec(self, run_id: str) -> SandboxExecRun:
+        """See SandboxesAPI.get_exec."""
+        return (await self._client._request("get", f"/execs/{_q(run_id)}")).data
+
+    async def exec_output(self, run_id: str, after_seq: int = 0) -> List[SandboxExecOutput]:
+        """See SandboxesAPI.exec_output."""
+        res = await self._client._request(
+            "get", f"/execs/{_q(run_id)}/output", params={"after_seq": after_seq}
+        )
+        return res.data or []
+
+    async def kill_exec(self, run_id: str) -> None:
+        """See SandboxesAPI.kill_exec."""
+        await self._client._request("post", f"/execs/{_q(run_id)}/signal")
+
+    def _remember_remote(self, sandbox_id: str, remote_id: str) -> None:
+        self._remote_ids[sandbox_id] = remote_id
+
+    async def _dispatch(self, sandbox_id: str, body: Dict[str, Any], wait: int) -> Response:
+        async def run(remote_id: str) -> Response:
+            return await self._client._request(
+                "post",
+                f"/remotes/{_q(remote_id)}/execs",
+                params={"wait": wait} if wait else None,
+                data=body,
+                timeout=wait + 30,
+            )
+
+        cached = self._remote_ids.get(sandbox_id)
+        if cached:
+            try:
+                return await run(cached)
+            except Exception as err:
+                if not _remote_gone(err):
+                    raise
+                self._remote_ids.pop(sandbox_id, None)
+        return await run(await self._remote_id(sandbox_id))
+
+    async def _remote_id(self, sandbox_id: str) -> str:
+        remote_id = _running_remote(sandbox_id, (await self.get(sandbox_id)).data)
+        self._remote_ids[sandbox_id] = remote_id
+        return remote_id
+
+    async def list_files(self, sandbox_id: str, path: str) -> Response:
+        """See SandboxesAPI.list_files."""
+        return await self._client._request("get", _files_path(sandbox_id), params={"path": path})
+
+    async def delete_file(self, sandbox_id: str, path: str) -> None:
+        """See SandboxesAPI.delete_file."""
+        await self._client._request("delete", _files_path(sandbox_id), params={"path": path})
+
+    async def import_file(self, sandbox_id: str, path: str, file_id: str) -> SandboxFileTransferDTO:
+        """See SandboxesAPI.import_file."""
+        res = await self._client._request(
+            "post",
+            f"{_files_path(sandbox_id)}/import",
+            data={"path": path, "file_id": file_id},
+            timeout=_TRANSFER_TIMEOUT,
+        )
+        return res.data
+
+    async def export_file(self, sandbox_id: str, path: str) -> SandboxFileTransferDTO:
+        """See SandboxesAPI.export_file."""
+        res = await self._client._request(
+            "post",
+            f"{_files_path(sandbox_id)}/export",
+            data={"path": path},
+            timeout=_TRANSFER_TIMEOUT,
+        )
+        return res.data
+
+    async def read_file(self, sandbox_id: str, path: str) -> bytes:
+        """See SandboxesAPI.read_file."""
+        if self._files is None:
+            raise SandboxError(
+                "read_file needs the files API: use the client's sandboxes, "
+                "not a bare AsyncSandboxesAPI"
+            )
+        files = self._files
+        t = await self.export_file(sandbox_id, path)
+        try:
+            url = t.get("download_url")
+            if not url:
+                raise SandboxError(f"the export of {path} returned no download URL")
+            return await _aio_download(url, path)
+        finally:
+            file_id = (t.get("file") or {}).get("id")
+            if file_id:
+                try:
+                    await files.delete(file_id)
+                except Exception:
+                    pass
+
+    async def read_text_file(self, sandbox_id: str, path: str) -> str:
+        """See SandboxesAPI.read_text_file."""
+        return (await self.read_file(sandbox_id, path)).decode("utf-8", errors="replace")
+
+    async def write_file(
+        self,
+        sandbox_id: str,
+        path: str,
+        content: Union[bytes, bytearray, memoryview, str],
+    ) -> SandboxFileTransferDTO:
+        """See SandboxesAPI.write_file."""
+        if self._files is None:
+            raise SandboxError(
+                "write_file needs the files API: use the client's sandboxes, "
+                "not a bare AsyncSandboxesAPI"
+            )
+        data = _content_bytes(path, content)
+        from ..client import UploadFileOptions
+
+        file = await self._files.upload(data, UploadFileOptions(filename=_upload_name(path)))
+        try:
+            return await self.import_file(sandbox_id, path, file["id"])
+        finally:
+            try:
+                await self._files.delete(file["id"])
+            except Exception:
+                pass
+
+    async def limits(self) -> Response:
+        """See SandboxesAPI.limits."""
+        return await self._client._request("get", "/sandboxes/limits")
+
+
+async def _aio_download(url: str, path: str) -> bytes:
+    from ..client import _require_aiohttp
+
+    aiohttp = await _require_aiohttp()
+    timeout_cfg = aiohttp.ClientTimeout(total=_TRANSFER_TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
+        async with session.get(url) as resp:
+            if resp.status // 100 != 2:
+                raise SandboxError(f"downloading {path} from storage: HTTP {resp.status}")
+            return await resp.read()

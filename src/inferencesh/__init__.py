@@ -60,6 +60,22 @@ from .api import (
     AsyncSessionHandle,
     SocketsAPI,
     AsyncSocketsAPI,
+    SandboxesAPI,
+    AsyncSandboxesAPI,
+)
+from .api.sandboxes import SandboxExecRun, SandboxExecResult, SandboxExecOutput
+# Sandbox handle (built on client.sandboxes)
+from .sandbox import (
+    Sandbox,
+    AsyncSandbox,
+    SandboxFiles,
+    AsyncSandboxFiles,
+    Process,
+    AsyncProcess,
+    Result,
+    OutputChunk,
+    SandboxError,
+    CommandError,
 )
 # Live sockets of stream functions (the caller's end; needs the async extra to dial)
 from .live import (
@@ -214,6 +230,22 @@ __all__ = [
     "pcm_format",
     "SocketsAPI",
     "AsyncSocketsAPI",
+    "SandboxesAPI",
+    "AsyncSandboxesAPI",
+    "SandboxExecRun",
+    "SandboxExecResult",
+    "SandboxExecOutput",
+    # Sandbox handle
+    "Sandbox",
+    "AsyncSandbox",
+    "SandboxFiles",
+    "AsyncSandboxFiles",
+    "Process",
+    "AsyncProcess",
+    "Result",
+    "OutputChunk",
+    "SandboxError",
+    "CommandError",
     "Socket",
     "Live",
     "PCM16",

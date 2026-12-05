@@ -688,6 +688,49 @@ The caller closing the socket ends the `async for`, so the final yield goes afte
 
 Binary frames are perishable media, so the kernel keeps at most 256 of them queued for the app (about five seconds of 20 ms audio) and drops the oldest when the app reads slower than the caller sends: latency stays bounded instead of growing for ever. Text frames — commands and patches — are never dropped. `socket.dropped` counts the binary frames lost so far, and setting `socket.binary_backlog = None` turns dropping off when every frame matters (a file sent in chunks).
 
+## sandboxes
+
+a sandbox is a box on inference.sh engines you run commands on. `Sandbox` is the handle:
+
+```python
+from inferencesh import Sandbox  # reads INFERENCE_API_KEY
+
+with Sandbox.create(name="build", vcpus=2, memory_mib=4096) as sb:  # waits until ready; stops on exit
+    r = sb.run("python3 -c 'print(1+1)'")
+    print(r.stdout, r.stderr, r.exit_code, r.ok)
+    r.check()  # raises CommandError unless it exited 0
+
+    sb.files.write("/work/a.py", "print('hi')")  # str | bytes
+    sb.files.read_text("/work/a.py")  # read() returns bytes
+    sb.files.list("/work")
+    sb.files.delete("/work/a.py")
+
+    p = sb.run("npm run dev", background=True, cwd="/work")
+    for chunk in p.output():  # OutputChunk(stream, text), until it ends
+        print(chunk.text, end="")
+    p.kill()
+    done = p.wait()  # Result with the whole output
+```
+
+- `sb.run(cmd, cwd=, env=, timeout=, stdin=, background=)`: a string runs through `sh -c`, a list (`["ls", "-la"]`) runs as given. `timeout` is seconds. It waits for the sandbox to be ready first.
+- `Sandbox.get("build")` finds one by id, remote id or name; `Sandbox.list()` returns all of yours.
+- `sb.stop()`, `sb.start()`, `sb.delete()`, `sb.refresh()`; `sb.id`, `sb.name`, `sb.status`, `sb.info`.
+- `Sandbox.create(keep=True)` is not stopped when the `with` block exits. Without `with`, call `sb.stop()` yourself.
+- Failures raise `SandboxError` (`status_code` when the API refused); `CommandError` carries the `Result`.
+- With an explicit client, pass `client=`: `Sandbox.create(name="build", client=client)`, `Sandbox.get("build", client=client)`.
+- async: `async with await AsyncSandbox.create(name="build") as sb: r = await sb.run("ls")`; `async for chunk in p.output()`.
+
+the id-based layer is `client.sandboxes` (`list`, `get`, `create`, `start`, `stop`, `delete`, `exec`, `start_exec`, `get_exec`, `exec_output`, `kill_exec`, `list_files`, `delete_file`, `import_file`, `export_file`, `read_file`, `read_text_file`, `write_file`, `limits`), returning the API's records:
+
+```python
+client = inference()
+sb = client.sandboxes.create({"name": "dev", "vcpus": 2}).data
+res = client.sandboxes.exec(sb["id"], "uname", args=["-a"], wait_seconds=30)  # runs as given, no shell
+print(res["done"], res["run"]["exit_code"], res["stdout"])
+client.sandboxes.write_file(sb["id"], "/work/a.txt", "hello")  # through file storage
+print(client.sandboxes.limits().data["limits"])
+```
+
 ## file handling
 
 the `File` class provides a standardized way to handle files in the inference.sh ecosystem:
