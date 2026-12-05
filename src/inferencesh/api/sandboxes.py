@@ -10,7 +10,7 @@ start, stop and delete answer at once and the status follows.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Literal, Optional, Union, TYPE_CHECKING
+from typing import Any, Dict, List, Literal, Optional, TypeVar, Union, TYPE_CHECKING
 from typing import TypedDict
 from urllib.parse import quote
 
@@ -21,11 +21,14 @@ from ..types import (
     CursorListRequest,
     SandboxDTO,
     SandboxFileTransferDTO,
+    SandboxStatus,
 )
 
 if TYPE_CHECKING:
     from ..client import Inference, AsyncInference
     from .files import FilesAPI, AsyncFilesAPI
+
+T = TypeVar("T")
 
 
 # TODO(models): use the generated types once the models release carries them
@@ -132,11 +135,15 @@ def _exec_body(
     return {k: v for k, v in body.items() if v is not None}
 
 
+def _run_finished(run: Any) -> bool:
+    return run.get("status") in EXEC_RUN_FINISHED
+
+
 def _with_done(data: Dict[str, Any]) -> SandboxExecResult:
     run = data.get("run") or {}
     return {
         "run": run,  # type: ignore[typeddict-item]
-        "done": run.get("status") in EXEC_RUN_FINISHED,
+        "done": _run_finished(run),
         "stdout": data.get("stdout", ""),
         "stderr": data.get("stderr", ""),
     }
@@ -148,7 +155,7 @@ def _remote_gone(err: Exception) -> bool:
 
 def _running_remote(sandbox_id: str, sandbox: SandboxDTO) -> str:
     status = sandbox.get("status")
-    if status != "running":
+    if status != SandboxStatus.RUNNING:
         raise SandboxError(f"sandbox {sandbox_id} is {status}, not running; start it first")
     remote_id = sandbox.get("remote_id")
     if not remote_id:
@@ -165,6 +172,54 @@ def _content_bytes(path: str, content: Union[bytes, bytearray, memoryview, str])
     if not data:
         raise ValueError(f"{path}: an empty file is not uploaded; make it with exec('touch')")
     return data
+
+
+def _require_files(files: Optional[T], method: str, cls_name: str) -> T:
+    # Without it the storage copy could not be made or deleted after.
+    if files is None:
+        raise SandboxError(
+            f"{method} needs the files API: use the client's sandboxes, not a bare {cls_name}"
+        )
+    return files
+
+
+def _transfer_file_id(t: SandboxFileTransferDTO) -> Optional[str]:
+    """The id of the storage copy a transfer made."""
+    return (t.get("file") or {}).get("id")
+
+
+def _download_url(t: SandboxFileTransferDTO, path: str) -> str:
+    url = t.get("download_url")
+    if not url:
+        raise SandboxError(f"the export of {path} returned no download URL")
+    return url
+
+
+def _discard(files: "FilesAPI", file_id: Optional[str]) -> None:
+    """Delete a storage copy, best effort."""
+    if file_id:
+        try:
+            files.delete(file_id)
+        except Exception:
+            pass
+
+
+async def _adiscard(files: "AsyncFilesAPI", file_id: Optional[str]) -> None:
+    """See _discard."""
+    if file_id:
+        try:
+            await files.delete(file_id)
+        except Exception:
+            pass
+
+
+def _download(url: str, path: str) -> bytes:
+    from ..client import _require_requests
+
+    resp = _require_requests().get(url, timeout=_TRANSFER_TIMEOUT)
+    if not resp.ok:
+        raise SandboxError(f"downloading {path} from storage: HTTP {resp.status_code}")
+    return resp.content
 
 
 class SandboxesAPI:
@@ -355,30 +410,12 @@ class SandboxesAPI:
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         """Read a file from a running sandbox. It goes through your file
         storage (an export, then a download); the storage copy is deleted after."""
-        # Without it the export's storage copy could not be deleted after.
-        if self._files is None:
-            raise SandboxError(
-                "read_file needs the files API: use the client's sandboxes, not a bare SandboxesAPI"
-            )
-        files = self._files
+        files = _require_files(self._files, "read_file", "SandboxesAPI")
         t = self.export_file(sandbox_id, path)
         try:
-            url = t.get("download_url")
-            if not url:
-                raise SandboxError(f"the export of {path} returned no download URL")
-            from ..client import _require_requests
-
-            resp = _require_requests().get(url, timeout=_TRANSFER_TIMEOUT)
-            if not resp.ok:
-                raise SandboxError(f"downloading {path} from storage: HTTP {resp.status_code}")
-            return resp.content
+            return _download(_download_url(t, path), path)
         finally:
-            file_id = (t.get("file") or {}).get("id")
-            if file_id:
-                try:
-                    files.delete(file_id)
-                except Exception:
-                    pass
+            _discard(files, _transfer_file_id(t))
 
     def read_text_file(self, sandbox_id: str, path: str) -> str:
         """Read a UTF-8 text file from a running sandbox; a leading BOM is kept."""
@@ -396,22 +433,15 @@ class SandboxesAPI:
         can be as large as one upload; the storage copy is deleted after.
         Storage takes no empty upload: make an empty file with ``exec`` (``touch``).
         """
-        if self._files is None:
-            raise SandboxError(
-                "write_file needs the files API: use the client's sandboxes, "
-                "not a bare SandboxesAPI"
-            )
+        files = _require_files(self._files, "write_file", "SandboxesAPI")
         data = _content_bytes(path, content)
         from ..client import UploadFileOptions
 
-        file = self._files.upload(data, UploadFileOptions(filename=_upload_name(path)))
+        file = files.upload(data, UploadFileOptions(filename=_upload_name(path)))
         try:
             return self.import_file(sandbox_id, path, file["id"])
         finally:
-            try:
-                self._files.delete(file["id"])
-            except Exception:
-                pass
+            _discard(files, file["id"])
 
     def limits(self) -> Response:
         """What the team may run now, and the sizes one sandbox may ask for.
@@ -571,25 +601,12 @@ class AsyncSandboxesAPI:
 
     async def read_file(self, sandbox_id: str, path: str) -> bytes:
         """See SandboxesAPI.read_file."""
-        if self._files is None:
-            raise SandboxError(
-                "read_file needs the files API: use the client's sandboxes, "
-                "not a bare AsyncSandboxesAPI"
-            )
-        files = self._files
+        files = _require_files(self._files, "read_file", "AsyncSandboxesAPI")
         t = await self.export_file(sandbox_id, path)
         try:
-            url = t.get("download_url")
-            if not url:
-                raise SandboxError(f"the export of {path} returned no download URL")
-            return await _aio_download(url, path)
+            return await _aio_download(_download_url(t, path), path)
         finally:
-            file_id = (t.get("file") or {}).get("id")
-            if file_id:
-                try:
-                    await files.delete(file_id)
-                except Exception:
-                    pass
+            await _adiscard(files, _transfer_file_id(t))
 
     async def read_text_file(self, sandbox_id: str, path: str) -> str:
         """See SandboxesAPI.read_text_file."""
@@ -602,22 +619,15 @@ class AsyncSandboxesAPI:
         content: Union[bytes, bytearray, memoryview, str],
     ) -> SandboxFileTransferDTO:
         """See SandboxesAPI.write_file."""
-        if self._files is None:
-            raise SandboxError(
-                "write_file needs the files API: use the client's sandboxes, "
-                "not a bare AsyncSandboxesAPI"
-            )
+        files = _require_files(self._files, "write_file", "AsyncSandboxesAPI")
         data = _content_bytes(path, content)
         from ..client import UploadFileOptions
 
-        file = await self._files.upload(data, UploadFileOptions(filename=_upload_name(path)))
+        file = await files.upload(data, UploadFileOptions(filename=_upload_name(path)))
         try:
             return await self.import_file(sandbox_id, path, file["id"])
         finally:
-            try:
-                await self._files.delete(file["id"])
-            except Exception:
-                pass
+            await _adiscard(files, file["id"])
 
     async def limits(self) -> Response:
         """See SandboxesAPI.limits."""

@@ -40,6 +40,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    NoReturn,
     Tuple,
     TypeVar,
     Union,
@@ -48,12 +49,13 @@ from typing import (
 )
 
 from .api.sandboxes import (
-    EXEC_RUN_FINISHED,
     AsyncSandboxesAPI,
     SandboxesAPI,
     SandboxError,
+    _run_finished,
 )
 from .models.errors import APIError
+from .types import FilterOperator, SandboxDesiredState, SandboxStatus
 
 if TYPE_CHECKING:
     from .client import Inference, AsyncInference
@@ -145,10 +147,12 @@ _env_async: Optional[AsyncSandboxesAPI] = None
 
 def _env_settings() -> Dict[str, Any]:
     """INFERENCE_API_KEY and, if set, INFERENCE_API_BASE_URL."""
-    api_key = os.environ.get("INFERENCE_API_KEY")
+    from .client import API_KEY_ENV
+
+    api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         raise SandboxError(
-            "set INFERENCE_API_KEY, or pass a client: Sandbox.create(..., client=client)"
+            f"set {API_KEY_ENV}, or pass a client: Sandbox.create(..., client=client)"
         )
     return {"api_key": api_key, "base_url": os.environ.get("INFERENCE_API_BASE_URL") or None}
 
@@ -184,24 +188,26 @@ def _wrap(err: Exception, what: str) -> SandboxError:
     return SandboxError(f"{what}: {err}")
 
 
+def _reraise(err: Exception, what: str) -> NoReturn:
+    """Raise err as a SandboxError, chained to it unless it already is one."""
+    wrapped = _wrap(err, what)
+    if wrapped is err:
+        raise err
+    raise wrapped from err
+
+
 def _call(what: str, fn: Callable[[], T]) -> T:
     try:
         return fn()
     except Exception as err:
-        wrapped = _wrap(err, what)
-        if wrapped is err:
-            raise
-        raise wrapped from err
+        _reraise(err, what)
 
 
 async def _acall(what: str, aw: Awaitable[T]) -> T:
     try:
         return await aw
     except Exception as err:
-        wrapped = _wrap(err, what)
-        if wrapped is err:
-            raise
-        raise wrapped from err
+        _reraise(err, what)
 
 
 def _random_suffix() -> str:
@@ -253,15 +259,21 @@ def _make_result(run: Any, stdout: str, stderr: str) -> Result:
     )
 
 
-def _finished(run: Any) -> bool:
-    return run.get("status") in EXEC_RUN_FINISHED
-
-
 class _OutputDecoder:
     """A run's chunks as text per stream, keeping a character split across chunks whole."""
 
     def __init__(self) -> None:
         self._decoders: Dict[str, Any] = {}
+        #: The seq of the last chunk fed; the next page is read after it.
+        self.after = 0
+
+    def feed(self, chunks: List[Any]) -> List[OutputChunk]:
+        """A page of chunks decoded in order."""
+        out = []
+        for c in chunks:
+            self.after = max(self.after, c.get("seq", 0))
+            out.append(self.decode(c))
+        return out
 
     def decode(self, chunk: Any) -> OutputChunk:
         stream = chunk.get("stream", "stdout")
@@ -271,8 +283,23 @@ class _OutputDecoder:
         return OutputChunk(stream, dec.decode(base64.b64decode(chunk.get("data") or "")))
 
 
+class _Texts:
+    """Output pieces per stream, joined once at the end."""
+
+    def __init__(self) -> None:
+        self._parts: Dict[str, List[str]] = {"stdout": [], "stderr": []}
+
+    def add(self, pieces: List[OutputChunk]) -> None:
+        for piece in pieces:
+            self._parts.setdefault(piece.stream, []).append(piece.text)
+
+    def joined(self) -> Tuple[str, str]:
+        return "".join(self._parts["stdout"]), "".join(self._parts["stderr"])
+
+
 def _list_request(field_name: str, ref: str) -> Any:
-    return {"limit": 100, "filters": [{"field": field_name, "operator": "eq", "value": ref}]}
+    filt = {"field": field_name, "operator": FilterOperator.OP_EQUAL, "value": ref}
+    return {"limit": 100, "filters": [filt]}
 
 
 def _pick(field_name: str, ref: str, items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -296,11 +323,58 @@ def _create_request(name: Optional[str], fields: Dict[str, Any]) -> Any:
 def _stuck(d: Dict[str, Any], label: str) -> Optional[str]:
     """Why waiting on the sandbox is pointless, or None."""
     status = d.get("status")
-    if status == "failed":
+    if status == SandboxStatus.FAILED:
         return f"sandbox {label} failed: {d.get('status_reason') or 'no reason given'}"
-    if status in ("stopped", "stopping") and d.get("desired_state") != "running":
+    if (
+        status in (SandboxStatus.STOPPED, SandboxStatus.STOPPING)
+        and d.get("desired_state") != SandboxDesiredState.SANDBOX_DESIRED_RUNNING
+    ):
         return f"sandbox {label} is {status}; start() starts it"
     return None
+
+
+class _SandboxBase:
+    """What Sandbox and AsyncSandbox share: the record as last read."""
+
+    def __init__(self, api: Any, dto: Dict[str, Any], keep: bool) -> None:
+        self._api = api
+        self._dto = dto
+        self._keep = keep
+
+    @property
+    def id(self) -> str:
+        return self._dto["id"]
+
+    @property
+    def name(self) -> Optional[str]:
+        return self._dto.get("name")
+
+    @property
+    def status(self) -> Optional[str]:
+        """The status as last read; ``refresh()`` reads it again."""
+        return self._dto.get("status")
+
+    @property
+    def remote_id(self) -> Optional[str]:
+        return self._dto.get("remote_id") or None
+
+    @property
+    def info(self) -> Dict[str, Any]:
+        """The sandbox record (SandboxDTO) as last read."""
+        return self._dto
+
+    def _is_ready(self) -> bool:
+        return self.status == SandboxStatus.RUNNING and bool(self.remote_id)
+
+    def _not_ready(self, timeout: float, deadline: float) -> Optional[str]:
+        """Why to stop waiting for the sandbox, or None to keep waiting."""
+        reason = _stuck(self._dto, str(self.name))
+        if reason is None and time.monotonic() >= deadline:
+            reason = f"sandbox {self.name} not ready after {timeout}s (status {self.status})"
+        return reason
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(id={self.id!r}, name={self.name!r}, status={self.status!r})"
 
 
 # --------------- sync ---------------
@@ -323,22 +397,14 @@ class Process:
         """Its stdout and stderr as written, from the start, until it ends.
         Each call reads from the start again."""
         decoder = _OutputDecoder()
-        after = 0
         while True:
-            chunks = self._output(after)
-            for c in chunks:
-                after = max(after, c.get("seq", 0))
-                out = decoder.decode(c)
-                if out.text:
-                    yield out
+            chunks = self._output(decoder.after)
+            yield from (out for out in decoder.feed(chunks) if out.text)
             if chunks:
                 continue
-            if _finished(self._run()):
+            if _run_finished(self._run()):
                 # Chunks written just before it ended may land after the empty read.
-                for c in self._output(after):
-                    out = decoder.decode(c)
-                    if out.text:
-                        yield out
+                yield from (out for out in decoder.feed(self._output(decoder.after)) if out.text)
                 return
             time.sleep(Sandbox.poll_interval)
 
@@ -349,7 +415,7 @@ class Process:
     def wait(self) -> Result:
         """Wait for it to end and return its whole output."""
         run = self._run()
-        while not _finished(run):
+        while not _run_finished(run):
             time.sleep(Sandbox.poll_interval)
             run = self._run()
         stdout, stderr = self._collect()
@@ -358,16 +424,12 @@ class Process:
     def _collect(self) -> Tuple[str, str]:
         """Its whole kept output, page by page."""
         decoder = _OutputDecoder()
-        out = {"stdout": "", "stderr": ""}
-        after = 0
+        texts = _Texts()
         while True:
-            chunks = self._output(after)
+            chunks = self._output(decoder.after)
             if not chunks:
-                return out["stdout"], out["stderr"]
-            for c in chunks:
-                after = max(after, c.get("seq", 0))
-                piece = decoder.decode(c)
-                out[piece.stream] = out.get(piece.stream, "") + piece.text
+                return texts.joined()
+            texts.add(decoder.feed(chunks))
 
 
 class SandboxFiles:
@@ -407,7 +469,7 @@ class SandboxFiles:
         _call(f"deleting {path}", lambda: self._api.delete_file(self._sb.id, path))
 
 
-class Sandbox:
+class Sandbox(_SandboxBase):
     """A sandbox: a box on our engines you run commands on.
 
     Make one with ``Sandbox.create``, find one with ``Sandbox.get`` or
@@ -419,10 +481,10 @@ class Sandbox:
     #: How often status and output are polled, in seconds.
     poll_interval = 1.0
 
+    _api: SandboxesAPI
+
     def __init__(self, api: SandboxesAPI, dto: Dict[str, Any], keep: bool = False) -> None:
-        self._api = api
-        self._dto = dto
-        self._keep = keep
+        super().__init__(api, dto, keep)
         #: Files on the sandbox.
         self.files = SandboxFiles(self, api)
 
@@ -508,28 +570,6 @@ class Sandbox:
                 return out
             cursor = nxt
 
-    @property
-    def id(self) -> str:
-        return self._dto["id"]
-
-    @property
-    def name(self) -> Optional[str]:
-        return self._dto.get("name")
-
-    @property
-    def status(self) -> Optional[str]:
-        """The status as last read; ``refresh()`` reads it again."""
-        return self._dto.get("status")
-
-    @property
-    def remote_id(self) -> Optional[str]:
-        return self._dto.get("remote_id") or None
-
-    @property
-    def info(self) -> Dict[str, Any]:
-        """The sandbox record (SandboxDTO) as last read."""
-        return self._dto
-
     def refresh(self) -> "Sandbox":
         """Read the sandbox again."""
         self._dto = _call(f"reading sandbox {self.id}", lambda: self._api.get(self.id).data)
@@ -540,22 +580,21 @@ class Sandbox:
         the last read says so; run waits on its own."""
         if self._is_ready():
             return self
+        return self._await_ready(timeout, refreshed=False)
+
+    def _await_ready(self, timeout: float, *, refreshed: bool) -> "Sandbox":
+        """Poll until ready; ``refreshed`` skips the first read (the record was just read)."""
         deadline = time.monotonic() + timeout
         while True:
-            self.refresh()
+            if not refreshed:
+                self.refresh()
+            refreshed = False
             if self._is_ready():
                 return self
-            reason = _stuck(self._dto, str(self.name))
+            reason = self._not_ready(timeout, deadline)
             if reason:
                 raise SandboxError(reason)
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f"sandbox {self.name} not ready after {timeout}s (status {self.status})"
-                )
             time.sleep(Sandbox.poll_interval)
-
-    def _is_ready(self) -> bool:
-        return self.status == "running" and bool(self.remote_id)
 
     @overload
     def run(
@@ -614,14 +653,10 @@ class Sandbox:
                 # 409: the remote is not connected yet (a box just started) or went away.
                 retry = isinstance(err, APIError) and err.status_code == 409
                 if not retry or time.monotonic() >= deadline:
-                    wrapped = _wrap(err, "running the command")
-                    if wrapped is err:
-                        raise
-                    raise wrapped from err
+                    _reraise(err, "running the command")
             time.sleep(Sandbox.poll_interval)
             self.refresh()
-            if not self._is_ready():
-                self.ready()
+            self._await_ready(READY_TIMEOUT, refreshed=True)
 
     def start(self, *, wait: bool = True, timeout: float = READY_TIMEOUT) -> "Sandbox":
         """Start a stopped sandbox and wait until it is ready (``wait=False`` returns at once)."""
@@ -653,9 +688,6 @@ class Sandbox:
             if exc_type is None:
                 raise
 
-    def __repr__(self) -> str:
-        return f"Sandbox(id={self.id!r}, name={self.name!r}, status={self.status!r})"
-
 
 # --------------- async ---------------
 
@@ -675,19 +707,15 @@ class AsyncProcess:
     async def output(self) -> AsyncIterator[OutputChunk]:
         """See Process.output."""
         decoder = _OutputDecoder()
-        after = 0
         while True:
-            chunks = await self._output(after)
-            for c in chunks:
-                after = max(after, c.get("seq", 0))
-                out = decoder.decode(c)
+            chunks = await self._output(decoder.after)
+            for out in decoder.feed(chunks):
                 if out.text:
                     yield out
             if chunks:
                 continue
-            if _finished(await self._run()):
-                for c in await self._output(after):
-                    out = decoder.decode(c)
+            if _run_finished(await self._run()):
+                for out in decoder.feed(await self._output(decoder.after)):
                     if out.text:
                         yield out
                 return
@@ -700,20 +728,21 @@ class AsyncProcess:
     async def wait(self) -> Result:
         """Wait for it to end and return its whole output."""
         run = await self._run()
-        while not _finished(run):
+        while not _run_finished(run):
             await asyncio.sleep(AsyncSandbox.poll_interval)
             run = await self._run()
+        stdout, stderr = await self._collect()
+        return _make_result(run, stdout, stderr)
+
+    async def _collect(self) -> Tuple[str, str]:
+        """See Process._collect."""
         decoder = _OutputDecoder()
-        out = {"stdout": "", "stderr": ""}
-        after = 0
+        texts = _Texts()
         while True:
-            chunks = await self._output(after)
+            chunks = await self._output(decoder.after)
             if not chunks:
-                return _make_result(run, out["stdout"], out["stderr"])
-            for c in chunks:
-                after = max(after, c.get("seq", 0))
-                piece = decoder.decode(c)
-                out[piece.stream] = out.get(piece.stream, "") + piece.text
+                return texts.joined()
+            texts.add(decoder.feed(chunks))
 
 
 class AsyncSandboxFiles:
@@ -748,15 +777,15 @@ class AsyncSandboxFiles:
         await _acall(f"deleting {path}", self._api.delete_file(self._sb.id, path))
 
 
-class AsyncSandbox:
+class AsyncSandbox(_SandboxBase):
     """Async ``Sandbox``: ``async with await AsyncSandbox.create(...) as sb``."""
 
     poll_interval = 1.0
 
+    _api: AsyncSandboxesAPI
+
     def __init__(self, api: AsyncSandboxesAPI, dto: Dict[str, Any], keep: bool = False) -> None:
-        self._api = api
-        self._dto = dto
-        self._keep = keep
+        super().__init__(api, dto, keep)
         self.files = AsyncSandboxFiles(self, api)
 
     @classmethod
@@ -836,27 +865,8 @@ class AsyncSandbox:
                 return out
             cursor = nxt
 
-    @property
-    def id(self) -> str:
-        return self._dto["id"]
-
-    @property
-    def name(self) -> Optional[str]:
-        return self._dto.get("name")
-
-    @property
-    def status(self) -> Optional[str]:
-        return self._dto.get("status")
-
-    @property
-    def remote_id(self) -> Optional[str]:
-        return self._dto.get("remote_id") or None
-
-    @property
-    def info(self) -> Dict[str, Any]:
-        return self._dto
-
     async def refresh(self) -> "AsyncSandbox":
+        """See Sandbox.refresh."""
         res = await _acall(f"reading sandbox {self.id}", self._api.get(self.id))
         self._dto = res.data
         return self
@@ -865,22 +875,21 @@ class AsyncSandbox:
         """See Sandbox.ready."""
         if self._is_ready():
             return self
+        return await self._await_ready(timeout, refreshed=False)
+
+    async def _await_ready(self, timeout: float, *, refreshed: bool) -> "AsyncSandbox":
+        """See Sandbox._await_ready."""
         deadline = time.monotonic() + timeout
         while True:
-            await self.refresh()
+            if not refreshed:
+                await self.refresh()
+            refreshed = False
             if self._is_ready():
                 return self
-            reason = _stuck(self._dto, str(self.name))
+            reason = self._not_ready(timeout, deadline)
             if reason:
                 raise SandboxError(reason)
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f"sandbox {self.name} not ready after {timeout}s (status {self.status})"
-                )
             await asyncio.sleep(AsyncSandbox.poll_interval)
-
-    def _is_ready(self) -> bool:
-        return self.status == "running" and bool(self.remote_id)
 
     @overload
     async def run(
@@ -928,14 +937,10 @@ class AsyncSandbox:
             except Exception as err:
                 retry = isinstance(err, APIError) and err.status_code == 409
                 if not retry or time.monotonic() >= deadline:
-                    wrapped = _wrap(err, "running the command")
-                    if wrapped is err:
-                        raise
-                    raise wrapped from err
+                    _reraise(err, "running the command")
             await asyncio.sleep(AsyncSandbox.poll_interval)
             await self.refresh()
-            if not self._is_ready():
-                await self.ready()
+            await self._await_ready(READY_TIMEOUT, refreshed=True)
 
     async def start(self, *, wait: bool = True, timeout: float = READY_TIMEOUT) -> "AsyncSandbox":
         res = await _acall(f"starting sandbox {self.id}", self._api.start(self.id))
@@ -964,6 +969,3 @@ class AsyncSandbox:
         except Exception:
             if exc_type is None:
                 raise
-
-    def __repr__(self) -> str:
-        return f"AsyncSandbox(id={self.id!r}, name={self.name!r}, status={self.status!r})"

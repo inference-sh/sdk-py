@@ -648,13 +648,7 @@ class Inference:
             if resp.status_code == 412 and payload and isinstance(payload, dict) and "errors" in payload:
                 raise RequirementsNotMetError.from_response(payload, resp.status_code)
 
-            error_detail = None
-            if payload and isinstance(payload, dict):
-                error_detail = payload.get("detail") or payload.get("title") or payload.get("message") or json.dumps(payload)
-            elif response_text:
-                error_detail = response_text[:500]
-
-            raise APIError(resp.status_code, error_detail or "Request failed", response_text)
+            raise APIError(resp.status_code, _error_detail(payload, response_text), response_text)
 
         if resp.status_code == 204:
             return Response(None)
@@ -881,7 +875,7 @@ class Inference:
         if not (200 <= put_resp.status_code < 300):
             # The record was counted at its size and holds nothing: drop it.
             try:
-                self._request("delete", f"/files/{file_obj['id']}")
+                self._files.delete(file_obj["id"])
             except Exception:
                 pass
             raise RuntimeError(f"Failed to upload file content: {put_resp.reason}")
@@ -1303,13 +1297,7 @@ class AsyncInference:
                     if resp.status == 412 and payload and isinstance(payload, dict) and "errors" in payload:
                         raise RequirementsNotMetError.from_response(payload, resp.status)
 
-                    error_detail = None
-                    if payload and isinstance(payload, dict):
-                        error_detail = payload.get("detail") or payload.get("title") or payload.get("message") or json.dumps(payload)
-                    elif response_text:
-                        error_detail = response_text[:500]
-
-                    raise APIError(resp.status, error_detail or "Request failed", response_text)
+                    raise APIError(resp.status, _error_detail(payload, response_text), response_text)
 
                 if resp.status == 204:
                     return Response(None)
@@ -1585,7 +1573,7 @@ class AsyncInference:
         if not put_ok:
             # The record was counted at its size and holds nothing: drop it.
             try:
-                await self._request("delete", f"/files/{file_obj['id']}")
+                await self._files.delete(file_obj["id"])
             except Exception:
                 pass
             raise RuntimeError(f"Failed to upload file content: {put_reason}")
@@ -1786,7 +1774,7 @@ def _problem_status(payload: Any) -> Optional[int]:
 
 def _error_detail(payload: Any, response_text: str) -> str:
     """The message of a problem body: its detail, else its title."""
-    if isinstance(payload, dict):
+    if payload and isinstance(payload, dict):
         for key in ("detail", "title", "message"):
             if payload.get(key):
                 return payload[key]
