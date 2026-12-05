@@ -712,9 +712,12 @@ async def test_run_retries_while_the_remote_is_still_connecting(wire, mode):
     wire.json(conflict, status=409)
     wire.ok(RUNNING)  # the API's own look-up after the kept remote's 409
     wire.json(conflict, status=409)
-    wire.ok(RUNNING)  # the handle's refresh
+    wire.ok(RUNNING)  # the handle's refresh (not a second read from ready())
     wire.ok({**EXITED_0, "stdout": "ok"})
     assert (await call(sb.run("true"))).stdout == "ok"
+    sandbox_reads = [c for c in wire.calls
+                     if c["method"] == "GET" and c["url"] == f"{BASE}/sandboxes/sb1"]
+    assert len(sandbox_reads) == 2
 
 
 async def test_run_refuses_a_stopped_sandbox(wire, mode):
@@ -780,6 +783,19 @@ async def test_wait_returns_the_result(wire, mode):
     wire.ok([])
     r = await call(p.wait())
     assert (r.stdout, r.exit_code, r.ok) == ("bye", -1, False)
+
+
+async def test_background_wait_joins_output_from_several_pages(wire, mode):
+    """Process.wait / AsyncProcess._collect must fold every output page before joining."""
+    p = await background(wire, mode)
+    wire.ok({"id": "ex1", "status": "running"})
+    wire.ok({"id": "ex1", "status": "exited", "exit_code": 0})
+    wire.ok([{"seq": 1, "stream": "stdout", "data": b64("line1\n")},
+             {"seq": 2, "stream": "stderr", "data": b64("err")}])
+    wire.ok([{"seq": 3, "stream": "stdout", "data": b64(" line2")}])
+    wire.ok([])
+    r = await call(p.wait())
+    assert (r.stdout, r.stderr, r.ok) == ("line1\n line2", "err", True)
 
 
 async def test_files_write_text_through_storage(wire, mode):
