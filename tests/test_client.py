@@ -1460,6 +1460,84 @@ async def test_async_run_raises_requirements_not_met_with_add_secret_action(monk
 
 
 @pytest.mark.asyncio
+async def test_async_run_raises_requirements_not_met_with_setup_action_or_alternate(
+    monkeypatch,
+):
+    """Async client.run must preserve nested action.or setup alternates from 412 payloads."""
+    import inferencesh.client as client_mod
+
+    class FailingResponse:
+        def __init__(self):
+            self.status = 412
+            self.content_type = "application/json"
+
+        @property
+        def ok(self):
+            return False
+
+        async def text(self):
+            return json.dumps({
+                "errors": [
+                    {
+                        "type": "credential",
+                        "key": "slack",
+                        "message": "Connect Slack or paste a bot token",
+                        "action": {
+                            "type": "connect",
+                            "provider": "slack",
+                            "or": {
+                                "type": "add_secret",
+                                "provider": "slack",
+                                "secrets": ["SLACK_BOT_TOKEN"],
+                            },
+                        },
+                    },
+                ],
+            })
+
+        async def json(self):
+            return json.loads(await self.text())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FailingClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def request(self, method, url, **kwargs):
+            if url.endswith("/apps/run"):
+                return FailingResponse()
+            return MockAsyncResponse()
+
+    mock_aiohttp = MagicMock()
+    mock_aiohttp.ClientTimeout = MagicMock(return_value=MagicMock())
+    mock_aiohttp.ClientSession = lambda **kwargs: FailingClientSession()
+
+    async def require_aiohttp():
+        return mock_aiohttp
+
+    monkeypatch.setattr(client_mod, "_require_aiohttp", require_aiohttp)
+
+    client = AsyncInference(api_key="test")
+    with pytest.raises(RequirementsNotMetError) as exc_info:
+        await client.run({"app": "some/app", "input": {}}, wait=False)
+
+    action = exc_info.value.errors[0].action
+    assert action is not None
+    assert action.type == "connect"
+    assert action.or_ is not None
+    assert action.or_.type == "add_secret"
+    assert action.or_.secrets == ["SLACK_BOT_TOKEN"]
+
+
+@pytest.mark.asyncio
 async def test_async_run_wait_false(patch_aiohttp):
     """Test async run() with wait=False returns task info immediately."""
     client = AsyncInference(api_key="test")
