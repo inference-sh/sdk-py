@@ -56,6 +56,21 @@ def test_internal_tools_credentials_opt_in_flag():
     assert disabled["credentials"] is False
 
 
+def test_internal_tools_wait_opt_in_flag():
+    hints = get_type_hints(InternalToolsConfig)
+    assert hints["wait"] == Optional[bool]
+
+    enabled: InternalToolsConfig = {
+        "plan": True,
+        "wait": True,
+    }
+    disabled: InternalToolsConfig = {
+        "wait": False,
+    }
+    assert enabled["wait"] is True
+    assert disabled["wait"] is False
+
+
 def test_remote_sandbox_mount_namespace_fields():
     hints = get_type_hints(RemoteSandbox)
     assert hints["mount_ns"] == bool

@@ -533,10 +533,23 @@ class TestInternalToolsBuilder:
         assert config == {"finish": True}
 
     def test_opt_in_categories(self):
-        config = internal_tools().meta().artifact().agent().remote().knowledge().skills(False).build()
+        config = (
+            internal_tools()
+            .meta()
+            .artifact()
+            .agent()
+            .remote()
+            .knowledge()
+            .wait()
+            .credentials()
+            .skills(False)
+            .build()
+        )
         assert config == {
             "meta": True, "artifact": True, "agent": True,
-            "remote": True, "knowledge": True, "skills": False,
+            "remote": True, "knowledge": True,
+            "wait": True, "credentials": True,
+            "skills": False,
         }
 
     def test_all_leaves_opt_in_categories_unset(self):
