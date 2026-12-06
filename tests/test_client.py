@@ -1044,6 +1044,96 @@ def test_upload_file_from_path(tmp_path, patch_requests):
     assert patch_requests.put_calls[0]["size"] == 11  # len(b"hello world")
 
 
+def test_upload_file_deletes_record_when_storage_put_fails(monkeypatch):
+    """A failed storage PUT must drop the empty file record (v0.46 upload cleanup)."""
+    import inferencesh.client as client_mod
+
+    api_calls = []
+
+    def fake_request(method, url, params=None, data=None, headers=None, stream=False, timeout=None):
+        api_calls.append((method.upper(), url))
+        if url.endswith("/files") and method.upper() == "POST":
+            return DummyResponse(json_data=[
+                {"id": "file_1", "upload_url": "https://upload.example.com/file"},
+            ])
+        if url.endswith("/files/file_1") and method.upper() == "DELETE":
+            return DummyResponse(status_code=204, json_data=None)
+        return DummyResponse()
+
+    class FakeRequestsModule:
+        def request(self, *args, **kwargs):
+            return fake_request(*args, **kwargs)
+
+        def put(self, url, data=None, headers=None):
+            resp = DummyResponse(status_code=403, text="Forbidden")
+            resp.reason = "Forbidden"
+            return resp
+
+    monkeypatch.setattr(client_mod, "_require_requests", lambda: FakeRequestsModule())
+
+    client = Inference(api_key="test")
+    with pytest.raises(RuntimeError, match="Failed to upload file content: Forbidden"):
+        client.upload_file(b"PNGDATA")
+
+    assert ("DELETE", "https://api.inference.sh/files/file_1") in api_calls
+
+
+def test_files_delete_via_namespace(monkeypatch):
+    """files.delete issues DELETE /files/{id}."""
+    import inferencesh.client as client_mod
+
+    deleted = []
+
+    def fake_request(method, url, params=None, data=None, headers=None, stream=False, timeout=None):
+        if method.upper() == "DELETE" and url.endswith("/files/my-file"):
+            deleted.append(url)
+            return DummyResponse(status_code=204, json_data=None)
+        return DummyResponse()
+
+    class FakeRequestsModule:
+        def request(self, *args, **kwargs):
+            return fake_request(*args, **kwargs)
+
+        def put(self, url, data=None, headers=None):
+            return DummyResponse(status_code=200)
+
+    monkeypatch.setattr(client_mod, "_require_requests", lambda: FakeRequestsModule())
+
+    client = Inference(api_key="test")
+    resp = client.files.delete("my-file")
+
+    assert deleted == ["https://api.inference.sh/files/my-file"]
+    assert resp.data is None
+
+
+def test_held_request_problem_body_raises_api_error(monkeypatch):
+    """A 200 whose body is RFC 9457 problem+json must raise APIError (exec wait, import/export)."""
+    import inferencesh.client as client_mod
+
+    class FakeRequestsModule:
+        def request(self, method, url, params=None, data=None, headers=None, stream=False, timeout=None):
+            return DummyResponse(
+                status_code=200,
+                json_data={
+                    "type": "https://inference.sh/problems/internal",
+                    "title": "Internal",
+                    "status": 500,
+                    "detail": "held request failed",
+                },
+            )
+
+        def put(self, url, data=None, headers=None):
+            return DummyResponse(status_code=200)
+
+    monkeypatch.setattr(client_mod, "_require_requests", lambda: FakeRequestsModule())
+
+    client = Inference(api_key="test")
+    with pytest.raises(APIError, match="HTTP 500: held request failed") as info:
+        client._request("get", "/held")
+
+    assert info.value.status_code == 500
+
+
 def test_task_status_enum():
     """Test TaskStatus enum values."""
     assert TaskStatus.RECEIVED == 1
@@ -1984,3 +2074,134 @@ async def test_async_upload_file_from_path(tmp_path, patch_aiohttp):
 
     assert file_obj["id"] == "file_async_1"
     assert file_obj["uri"] == "https://cloud.inference.sh/u/user/file_async_1.png"
+
+
+@pytest.mark.asyncio
+async def test_async_upload_file_deletes_record_when_storage_put_fails(monkeypatch):
+    """Async client drops the file record when the storage PUT fails."""
+    import inferencesh.client as client_mod
+
+    api_calls = []
+
+    class FailingPutResponse:
+        status = 403
+        reason = "Forbidden"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    class MockSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def request(self, method, url, **kwargs):
+            api_calls.append((method.upper(), url))
+            if url.endswith("/files") and method.upper() == "POST":
+                return MockAsyncResponse(json_data=[
+                    {"id": "file_async_1", "upload_url": "https://upload.example.com/async_file"},
+                ])
+            if url.endswith("/files/file_async_1") and method.upper() == "DELETE":
+                return MockAsyncResponse(status=204, json_data=None)
+            return MockAsyncResponse()
+
+        def put(self, url, **kwargs):
+            return FailingPutResponse()
+
+    class MockAiohttp:
+        ClientTimeout = MagicMock(return_value=MagicMock())
+
+        def ClientSession(self, timeout=None):
+            return MockSession()
+
+    async def require_aiohttp():
+        return MockAiohttp()
+
+    monkeypatch.setattr(client_mod, "_require_aiohttp", require_aiohttp)
+
+    client = AsyncInference(api_key="test")
+    with pytest.raises(RuntimeError, match="Failed to upload file content"):
+        await client.upload_file(b"PNGDATA")
+
+    assert ("DELETE", "https://api.inference.sh/files/file_async_1") in api_calls
+
+
+@pytest.mark.asyncio
+async def test_async_files_delete_via_namespace(monkeypatch):
+    """Async files.delete issues DELETE /files/{id}."""
+    import inferencesh.client as client_mod
+
+    deleted = []
+
+    class MockSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def request(self, method, url, **kwargs):
+            if method.upper() == "DELETE" and url.endswith("/files/my-file"):
+                deleted.append(url)
+                return MockAsyncResponse(status=204, json_data=None)
+            return MockAsyncResponse()
+
+    class MockAiohttp:
+        ClientTimeout = MagicMock(return_value=MagicMock())
+
+        def ClientSession(self, timeout=None):
+            return MockSession()
+
+    async def require_aiohttp():
+        return MockAiohttp()
+
+    monkeypatch.setattr(client_mod, "_require_aiohttp", require_aiohttp)
+
+    client = AsyncInference(api_key="test")
+    resp = await client.files.delete("my-file")
+
+    assert deleted == ["https://api.inference.sh/files/my-file"]
+    assert resp.data is None
+
+
+@pytest.mark.asyncio
+async def test_async_held_request_problem_body_raises_api_error(monkeypatch):
+    """Async _request treats a problem body under HTTP 200 like a refused response."""
+    import inferencesh.client as client_mod
+
+    class MockSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def request(self, method, url, **kwargs):
+            return MockAsyncResponse(json_data={
+                "type": "https://inference.sh/problems/internal",
+                "title": "Internal",
+                "status": 500,
+                "detail": "held request failed",
+            })
+
+    class MockAiohttp:
+        ClientTimeout = MagicMock(return_value=MagicMock())
+
+        def ClientSession(self, timeout=None):
+            return MockSession()
+
+    async def require_aiohttp():
+        return MockAiohttp()
+
+    monkeypatch.setattr(client_mod, "_require_aiohttp", require_aiohttp)
+
+    client = AsyncInference(api_key="test")
+    with pytest.raises(APIError, match="HTTP 500: held request failed") as info:
+        await client._request("get", "/held")
+
+    assert info.value.status_code == 500
