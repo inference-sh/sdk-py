@@ -7,6 +7,7 @@ import pytest
 from inferencesh import TaskStatus
 from inferencesh.client import (
     _aio_open_file,
+    _error_detail,
     _looks_like_base64,
     _process_stream_event,
     _strip_task,
@@ -138,3 +139,21 @@ class TestAioOpenFile:
 
         with pytest.raises(RuntimeError, match="pip install aiofiles"):
             _aio_open_file("/tmp/test.txt", "rb")
+
+
+class TestErrorDetail:
+    def test_prefers_detail_then_title_then_message(self):
+        assert _error_detail({"detail": "d", "title": "t", "message": "m"}, "") == "d"
+        assert _error_detail({"title": "t", "message": "m"}, "") == "t"
+        assert _error_detail({"message": "m"}, "") == "m"
+
+    def test_json_dumps_when_no_message_keys(self):
+        assert _error_detail({"code": "x"}, "") == '{"code": "x"}'
+
+    def test_skips_falsy_payload_keys(self):
+        assert _error_detail(None, "plain body") == "plain body"
+        assert _error_detail("", "trunc") == "trunc"
+        assert _error_detail(0, "nope") == "nope"
+
+    def test_empty_response_text_falls_back(self):
+        assert _error_detail(None, "") == "Request failed"
