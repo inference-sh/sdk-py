@@ -224,6 +224,17 @@ async def test_start_stop(wire, mode, method):
     assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb-1/{method}"
 
 
+async def test_stop_sends_force_only_when_asked(wire, mode):
+    wire.json({"id": "sb-1", "desired_state": "stopped"})
+    await call(api(mode).stop("sb-1"))
+    wire.json({"id": "sb-1", "desired_state": "stopped"})
+    await call(api(mode).stop("sb-1", force=True))
+    assert wire.calls == [
+        {"method": "POST", "url": f"{BASE}/sandboxes/sb-1/stop", "body": None},
+        {"method": "POST", "url": f"{BASE}/sandboxes/sb-1/stop", "body": {"force": True}},
+    ]
+
+
 async def test_delete(wire, mode):
     wire.status(204)
     await call(api(mode).delete("sb-1"))
@@ -852,6 +863,18 @@ async def test_stop_start_waits_refresh_delete(wire, mode):
         ("GET", f"{BASE}/sandboxes/sb1"),
         ("GET", f"{BASE}/sandboxes/sb1"),
         ("DELETE", f"{BASE}/sandboxes/sb1"),
+    ]
+
+
+async def test_handle_stop_force_and_exit_is_a_plain_stop(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await call(sb.stop(force=True))
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await enter_exit(sb)
+    assert [(c["url"], c["body"]) for c in wire.calls[-2:]] == [
+        (f"{BASE}/sandboxes/sb1/stop", {"force": True}),
+        (f"{BASE}/sandboxes/sb1/stop", None),
     ]
 
 
