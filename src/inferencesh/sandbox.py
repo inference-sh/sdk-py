@@ -90,7 +90,8 @@ AsyncSandboxClient = Union["AsyncInference", AsyncSandboxesAPI]
 #: Seconds create, start and run wait for the sandbox to be ready.
 READY_TIMEOUT = 300.0
 
-# How long the API holds a foreground run before the handle follows it.
+# How long a foreground run is followed for the last MiB of each stream;
+# past it, the handle reads its whole output once it ends.
 _RUN_WAIT = 60
 
 # A command that makes an empty file (storage takes no empty upload).
@@ -677,15 +678,14 @@ class Sandbox(_SandboxBase):
             background: Return a ``Process`` at once instead of waiting.
         """
         kw = _exec_kwargs(command, cwd, env, timeout, stdin)
+        run = self._dispatch(lambda: self._api.start_exec(self.id, **kw))
         if background:
-            run = self._dispatch(lambda: self._api.start_exec(self.id, **kw))
             return Process(self._api, run["id"])
-        # The API holds the request until the command ends (up to a minute) and
-        # answers the last MiB of each stream; past that, follow the run.
-        waited = self._dispatch(lambda: self._api.exec(self.id, wait_seconds=_RUN_WAIT, **kw))
-        if waited["done"]:
-            return _make_result(waited["run"], waited["stdout"], waited["stderr"])
-        return Process(self._api, waited["run"]["id"]).wait()
+        deadline = time.monotonic() + _RUN_WAIT
+        done = _call("running the command", lambda: self._api._finish(run, deadline, False))
+        if done["done"]:
+            return _make_result(done["run"], done["stdout"], done["stderr"])
+        return Process(self._api, run["id"]).wait()
 
     def _dispatch(self, fn: Callable[[], T]) -> T:
         """Dispatch, waiting for the sandbox first and again while its remote connects."""
@@ -993,15 +993,14 @@ class AsyncSandbox(_SandboxBase):
     ) -> Union[Result, AsyncProcess]:
         """See Sandbox.run; ``background`` returns an ``AsyncProcess``."""
         kw = _exec_kwargs(command, cwd, env, timeout, stdin)
+        run = await self._dispatch(lambda: self._api.start_exec(self.id, **kw))
         if background:
-            run = await self._dispatch(lambda: self._api.start_exec(self.id, **kw))
             return AsyncProcess(self._api, run["id"])
-        waited = await self._dispatch(
-            lambda: self._api.exec(self.id, wait_seconds=_RUN_WAIT, **kw)
-        )
-        if waited["done"]:
-            return _make_result(waited["run"], waited["stdout"], waited["stderr"])
-        return await AsyncProcess(self._api, waited["run"]["id"]).wait()
+        deadline = time.monotonic() + _RUN_WAIT
+        done = await _acall("running the command", self._api._finish(run, deadline, False))
+        if done["done"]:
+            return _make_result(done["run"], done["stdout"], done["stderr"])
+        return await AsyncProcess(self._api, run["id"]).wait()
 
     async def _dispatch(self, fn: Callable[[], Awaitable[T]]) -> T:
         await self.ready()

@@ -9,7 +9,10 @@ start, stop and delete answer at once and the status follows.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import os
+import time
 from typing import Any, Dict, List, Literal, Optional, TypeVar, Union, TYPE_CHECKING
 from typing import TypedDict
 from urllib.parse import quote
@@ -40,7 +43,7 @@ def _stop_body(force: bool) -> Optional[Dict[str, Any]]:
 
 
 # TODO(models): use the generated types once the models release carries them
-# (go/models has ExecRunDTO and ExecRunWaitDTO; the SDK output does not yet).
+# (go/models has ExecRunDTO; the SDK output does not yet).
 
 class SandboxExecRun(TypedDict, total=False):
     """One command run on a remote (the API's ExecRunDTO, the fields read here)."""
@@ -73,8 +76,8 @@ class SandboxExecResult(TypedDict):
     """The result of ``exec``: the run, and the last MiB of each stream.
 
     ``done`` is False when the command was still running when the wait ran
-    out; it keeps running. It is read from ``run["status"]`` (the API answers
-    no ``done``).
+    out; it keeps running, and stdout and stderr are its output so far. It is
+    read from ``run["status"]``.
     """
 
     run: SandboxExecRun
@@ -100,11 +103,21 @@ class SandboxError(RuntimeError):
 #: A run's statuses once it has finished.
 EXEC_RUN_FINISHED = frozenset({"exited", "killed", "denied"})
 
-#: The longest ``wait_seconds`` the API holds a request.
-EXEC_WAIT_MAX = 600
+#: How much of each stream ``exec`` returns: the last MiB, cut on a character boundary.
+EXEC_OUTPUT_MAX = 1 << 20
 
-# The request timeout of a held import or export: the API answers when the
-# box is done, with no bound of its own here.
+#: The most chunks one ``exec_output`` call answers; a shorter page is the last.
+EXEC_OUTPUT_PAGE = 2000
+
+# Following a run: the first poll after this many seconds, each next one
+# twice as late, up to _POLL_MAX.
+_POLL_FIRST = 0.25
+_POLL_MAX = 2.0
+
+# How long an import or export may take, end to end: the box's command ends
+# itself well before. Also the request timeout of the import and export
+# calls, which an older API answers only once the bytes have moved, and of
+# the download.
 _TRANSFER_TIMEOUT = 15 * 60
 
 
@@ -120,12 +133,61 @@ def _grants_path(sandbox_id: str) -> str:
     return f"/sandboxes/{_q(sandbox_id)}/grants"
 
 
-def _check_wait(wait: Any) -> int:
-    # 0 would answer the bare run, not a result: the API waits only for 1 or more.
-    whole = isinstance(wait, int) or (isinstance(wait, float) and wait.is_integer())
-    if isinstance(wait, bool) or not whole or wait < 1 or wait > EXEC_WAIT_MAX:
-        raise ValueError(f"wait_seconds is whole seconds from 1 to {EXEC_WAIT_MAX}, not {wait!r}")
-    return int(wait)
+def _check_wait(wait: Any) -> float:
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not wait > 0:
+        raise ValueError(f"wait_seconds is seconds above 0, not {wait!r}")
+    return float(wait)
+
+
+def _poll_delays():
+    """Seconds to sleep before each next read of a run: backing off to _POLL_MAX."""
+    delay = _POLL_FIRST
+    while True:
+        yield delay
+        delay = min(delay * 2, _POLL_MAX)
+
+
+def _next_delay(delays: Any, deadline: Optional[float]) -> Optional[float]:
+    """The next sleep, cut to the deadline; None once it has passed."""
+    delay = next(delays)
+    if deadline is None:
+        return delay
+    left = deadline - time.monotonic()
+    return min(delay, left) if left > 0 else None
+
+
+class _Tails:
+    """The last EXEC_OUTPUT_MAX bytes of each stream, fed page by page."""
+
+    def __init__(self) -> None:
+        self._bufs: Dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+        #: The seq of the last chunk fed; the next page is read after it.
+        self.after = 0
+
+    def feed(self, chunks: List[Any]) -> None:
+        # A few bytes past the tail, so text() can tell where its cut lands.
+        keep = EXEC_OUTPUT_MAX + 3
+        for c in chunks:
+            self.after = max(self.after, c.get("seq", 0))
+            buf = self._bufs.setdefault(c.get("stream", "stdout"), bytearray())
+            buf += base64.b64decode(c.get("data") or "")
+            if len(buf) > keep:
+                del buf[: len(buf) - keep]
+
+    def text(self, stream: str) -> str:
+        buf = bytes(self._bufs.get(stream, b""))
+        if len(buf) > EXEC_OUTPUT_MAX:
+            buf = buf[len(buf) - EXEC_OUTPUT_MAX:]
+            # Drop the continuation bytes of a character cut at the start.
+            start = 0
+            while start < min(len(buf), 3) and buf[start] & 0xC0 == 0x80:
+                start += 1
+            buf = buf[start:]
+        return buf.decode("utf-8", errors="replace")
+
+
+def _last_page(page: List[Any]) -> bool:
+    return len(page) < EXEC_OUTPUT_PAGE
 
 
 def _exec_body(
@@ -151,14 +213,53 @@ def _run_finished(run: Any) -> bool:
     return run.get("status") in EXEC_RUN_FINISHED
 
 
-def _with_done(data: Dict[str, Any]) -> SandboxExecResult:
-    run = data.get("run") or {}
+def _exec_result(run: SandboxExecRun, tails: Optional[_Tails]) -> SandboxExecResult:
     return {
-        "run": run,  # type: ignore[typeddict-item]
+        "run": run,
         "done": _run_finished(run),
-        "stdout": data.get("stdout", ""),
-        "stderr": data.get("stderr", ""),
+        "stdout": tails.text("stdout") if tails else "",
+        "stderr": tails.text("stderr") if tails else "",
     }
+
+
+def _run_ok(run: Any) -> bool:
+    return run.get("status") == "exited" and run.get("exit_code") == 0
+
+
+def _transfer_run(t: Any, what: str, path: str) -> Optional[SandboxExecRun]:
+    """The run moving a transfer's bytes, or None when the answer is the
+    finished transfer: an export of an empty file, or an API that answers
+    only once the bytes have moved. A finished one carries its file."""
+    if not isinstance(t, dict):
+        raise SandboxError(f"the {what} of {path} answered no transfer")
+    run = t.get("run")
+    if run:
+        return run
+    if not t.get("file"):
+        # An older API's failure past its 200: a problem body.
+        detail = t.get("detail") or t.get("title")
+        tail = f": {detail}" if isinstance(detail, str) and detail else ""
+        raise SandboxError(f"the {what} of {path} answered no file{tail}")
+    return None
+
+
+def _unfinished_transfer(what: str, path: str, run: Any) -> SandboxError:
+    return SandboxError(
+        f"the {what} of {path} is still {run.get('status')} after {_TRANSFER_TIMEOUT}s"
+        f" (run {run.get('id')})"
+    )
+
+
+def _failed_transfer(what: str, path: str, run: Any, stderr: str) -> SandboxError:
+    status = run.get("status")
+    how = f"exited with code {run.get('exit_code')}" if status == "exited" else f"was {status}"
+    reason = stderr.strip()
+    tail = f": {reason}" if reason else ""
+    return SandboxError(f"the {what} of {path} failed: its run {how}{tail}")
+
+
+def _settled(t: SandboxFileTransferDTO, run: Optional[SandboxExecRun]) -> SandboxFileTransferDTO:
+    return {**t, "run": run} if run is not None else t  # type: ignore[typeddict-unknown-key]
 
 
 def _remote_gone(err: Exception) -> bool:
@@ -304,7 +405,9 @@ class SandboxesAPI:
     ) -> SandboxExecResult:
         """Run a command on a running sandbox and wait for it.
 
-        The command runs as given, not through a shell.
+        The command runs as given, not through a shell. It is started, then
+        followed (``get_exec``, ``exec_output``) until it ends or
+        ``wait_seconds`` pass.
 
         Args:
             sandbox_id: The sandbox
@@ -314,16 +417,15 @@ class SandboxesAPI:
             env: KEY=VALUE entries
             timeout_ms: Kill the command after this long
             stdin: Written to the command's standard input, which is then closed
-            wait_seconds: How long to wait for it to finish, whole seconds
-                from 1 to 600 (default 60)
+            wait_seconds: How long to wait for it to finish, in seconds (default 60)
 
         Returns:
             The run with the last MiB of stdout and stderr; ``done`` is False
             when it is still running.
         """
-        wait = _check_wait(wait_seconds)
+        deadline = time.monotonic() + _check_wait(wait_seconds)
         body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
-        return _with_done(self._dispatch(sandbox_id, body, wait).data)
+        return self._finish(self._dispatch(sandbox_id, body).data, deadline)
 
     def start_exec(
         self,
@@ -339,7 +441,7 @@ class SandboxesAPI:
         """Start a command on a running sandbox and return its run at once.
         Follow it with ``get_exec`` and ``exec_output``; end it with ``kill_exec``."""
         body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
-        return self._dispatch(sandbox_id, body, 0).data
+        return self._dispatch(sandbox_id, body).data
 
     def get_exec(self, run_id: str) -> SandboxExecRun:
         """A run by its id: its status and, once it has ended, its exit code."""
@@ -357,20 +459,43 @@ class SandboxesAPI:
         """Kill a running command."""
         self._client._request("post", f"/execs/{_q(run_id)}/signal")
 
+    def _follow(self, run: SandboxExecRun, deadline: Optional[float]) -> SandboxExecRun:
+        """Read the run until it has finished or the deadline (monotonic) passed."""
+        delays = _poll_delays()
+        while not _run_finished(run):
+            delay = _next_delay(delays, deadline)
+            if delay is None:
+                break
+            time.sleep(delay)
+            run = self.get_exec(run["id"])
+        return run
+
+    def _finish(
+        self, run: SandboxExecRun, deadline: Optional[float], partial: bool = True
+    ) -> SandboxExecResult:
+        """Follow a started run until it ends or the deadline passes; then its
+        output (an unfinished run's only when ``partial``)."""
+        run = self._follow(run, deadline)
+        read = partial or _run_finished(run)
+        return _exec_result(run, self._tails(run["id"]) if read else None)
+
+    def _tails(self, run_id: str) -> _Tails:
+        """The last MiB of each of the run's streams, page by page."""
+        tails = _Tails()
+        while True:
+            page = self.exec_output(run_id, tails.after)
+            tails.feed(page)
+            if _last_page(page):
+                return tails
+
     def _remember_remote(self, sandbox_id: str, remote_id: str) -> None:
         """Keep a remote id the caller already read, so the next exec does not look it up."""
         self._remote_ids[sandbox_id] = remote_id
 
-    def _dispatch(self, sandbox_id: str, body: Dict[str, Any], wait: int) -> Response:
-        """POST the exec to the sandbox's remote; wait 0 answers the bare run."""
+    def _dispatch(self, sandbox_id: str, body: Dict[str, Any]) -> Response:
+        """POST the exec to the sandbox's remote; it answers the run at once."""
         def run(remote_id: str) -> Response:
-            return self._client._request(
-                "post",
-                f"/remotes/{_q(remote_id)}/execs",
-                params={"wait": wait} if wait else None,
-                data=body,
-                timeout=wait + 30,
-            )
+            return self._client._request("post", f"/remotes/{_q(remote_id)}/execs", data=body)
 
         cached = self._remote_ids.get(sandbox_id)
         if cached:
@@ -403,32 +528,60 @@ class SandboxesAPI:
 
     def import_file(self, sandbox_id: str, path: str, file_id: str) -> SandboxFileTransferDTO:
         """Have a running sandbox download a platform file (see ``files.upload``)
-        to an absolute path. The bytes go from storage to the box directly."""
-        res = self._client._request(
-            "post",
-            f"{_files_path(sandbox_id)}/import",
-            data={"path": path, "file_id": file_id},
-            timeout=_TRANSFER_TIMEOUT,
-        )
-        return res.data
+        to an absolute path. The bytes go from storage to the box directly.
+
+        Returns once they have: the call answers with the run moving them,
+        which is followed until it exits 0. A run that does not raises
+        ``SandboxError`` with the reason it printed.
+        """
+        t = self._transfer("import", sandbox_id, {"path": path, "file_id": file_id})
+        run = self._await_transfer("import", path, _transfer_run(t, "import", path))
+        return self._settle("import", path, t, run)
 
     def export_file(self, sandbox_id: str, path: str) -> SandboxFileTransferDTO:
         """Have a running sandbox upload the file at an absolute path into a new
-        platform file of yours; ``download_url`` fetches it for 15 minutes."""
+        platform file of yours; ``download_url`` fetches it for 15 minutes from
+        the call. Returns once the upload is done; see ``import_file``."""
+        t = self._transfer("export", sandbox_id, {"path": path})
+        run = self._await_transfer("export", path, _transfer_run(t, "export", path))
+        return self._settle("export", path, t, run)
+
+    def _transfer(self, what: str, sandbox_id: str, body: Dict[str, Any]) -> SandboxFileTransferDTO:
         res = self._client._request(
-            "post",
-            f"{_files_path(sandbox_id)}/export",
-            data={"path": path},
-            timeout=_TRANSFER_TIMEOUT,
+            "post", f"{_files_path(sandbox_id)}/{what}", data=body, timeout=_TRANSFER_TIMEOUT
         )
         return res.data
 
+    def _await_transfer(
+        self, what: str, path: str, run: Optional[SandboxExecRun]
+    ) -> Optional[SandboxExecRun]:
+        """Follow a transfer's run until it ends (None: there is none to follow).
+        Raises when it could not tell that the run ended."""
+        if run is None:
+            return None
+        run = self._follow(run, time.monotonic() + _TRANSFER_TIMEOUT)
+        if not _run_finished(run):
+            raise _unfinished_transfer(what, path, run)
+        return run
+
+    def _settle(
+        self, what: str, path: str, t: SandboxFileTransferDTO, run: Optional[SandboxExecRun]
+    ) -> SandboxFileTransferDTO:
+        """The transfer with its ended run; raises when the run did not exit 0."""
+        if run is not None and not _run_ok(run):
+            raise _failed_transfer(what, path, run, self._tails(run["id"]).text("stderr"))
+        return _settled(t, run)
+
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         """Read a file from a running sandbox. It goes through your file
-        storage (an export, then a download); the storage copy is deleted after."""
+        storage (an export, then a download once it is done); the storage
+        copy is deleted after."""
         files = _require_files(self._files, "read_file", "SandboxesAPI")
-        t = self.export_file(sandbox_id, path)
+        t = self._transfer("export", sandbox_id, {"path": path})
+        # Until the run has ended the upload may still land: the copy stays.
+        run = self._await_transfer("export", path, _transfer_run(t, "export", path))
         try:
+            self._settle("export", path, t, run)
             return _download(_download_url(t, path), path)
         finally:
             _discard(files, _transfer_file_id(t))
@@ -455,7 +608,15 @@ class SandboxesAPI:
 
         file = files.upload(data, UploadFileOptions(filename=_upload_name(path)))
         try:
-            return self.import_file(sandbox_id, path, file["id"])
+            t = self._transfer("import", sandbox_id, {"path": path, "file_id": file["id"]})
+            run = _transfer_run(t, "import", path)
+        except BaseException:
+            _discard(files, file["id"])
+            raise
+        # The box reads the copy until its run has ended: it is deleted only then.
+        run = self._await_transfer("import", path, run)
+        try:
+            return self._settle("import", path, t, run)
         finally:
             _discard(files, file["id"])
 
@@ -555,9 +716,9 @@ class AsyncSandboxesAPI:
         wait_seconds: int = 60,
     ) -> SandboxExecResult:
         """See SandboxesAPI.exec."""
-        wait = _check_wait(wait_seconds)
+        deadline = time.monotonic() + _check_wait(wait_seconds)
         body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
-        return _with_done((await self._dispatch(sandbox_id, body, wait)).data)
+        return await self._finish((await self._dispatch(sandbox_id, body)).data, deadline)
 
     async def start_exec(
         self,
@@ -572,7 +733,7 @@ class AsyncSandboxesAPI:
     ) -> SandboxExecRun:
         """See SandboxesAPI.start_exec."""
         body = _exec_body(command, args, cwd, env, timeout_ms, stdin)
-        return (await self._dispatch(sandbox_id, body, 0)).data
+        return (await self._dispatch(sandbox_id, body)).data
 
     async def get_exec(self, run_id: str) -> SandboxExecRun:
         """See SandboxesAPI.get_exec."""
@@ -589,17 +750,41 @@ class AsyncSandboxesAPI:
         """See SandboxesAPI.kill_exec."""
         await self._client._request("post", f"/execs/{_q(run_id)}/signal")
 
+    async def _follow(self, run: SandboxExecRun, deadline: Optional[float]) -> SandboxExecRun:
+        """See SandboxesAPI._follow."""
+        delays = _poll_delays()
+        while not _run_finished(run):
+            delay = _next_delay(delays, deadline)
+            if delay is None:
+                break
+            await asyncio.sleep(delay)
+            run = await self.get_exec(run["id"])
+        return run
+
+    async def _finish(
+        self, run: SandboxExecRun, deadline: Optional[float], partial: bool = True
+    ) -> SandboxExecResult:
+        """See SandboxesAPI._finish."""
+        run = await self._follow(run, deadline)
+        read = partial or _run_finished(run)
+        return _exec_result(run, await self._tails(run["id"]) if read else None)
+
+    async def _tails(self, run_id: str) -> _Tails:
+        """See SandboxesAPI._tails."""
+        tails = _Tails()
+        while True:
+            page = await self.exec_output(run_id, tails.after)
+            tails.feed(page)
+            if _last_page(page):
+                return tails
+
     def _remember_remote(self, sandbox_id: str, remote_id: str) -> None:
         self._remote_ids[sandbox_id] = remote_id
 
-    async def _dispatch(self, sandbox_id: str, body: Dict[str, Any], wait: int) -> Response:
+    async def _dispatch(self, sandbox_id: str, body: Dict[str, Any]) -> Response:
         async def run(remote_id: str) -> Response:
             return await self._client._request(
-                "post",
-                f"/remotes/{_q(remote_id)}/execs",
-                params={"wait": wait} if wait else None,
-                data=body,
-                timeout=wait + 30,
+                "post", f"/remotes/{_q(remote_id)}/execs", data=body
             )
 
         cached = self._remote_ids.get(sandbox_id)
@@ -627,29 +812,51 @@ class AsyncSandboxesAPI:
 
     async def import_file(self, sandbox_id: str, path: str, file_id: str) -> SandboxFileTransferDTO:
         """See SandboxesAPI.import_file."""
-        res = await self._client._request(
-            "post",
-            f"{_files_path(sandbox_id)}/import",
-            data={"path": path, "file_id": file_id},
-            timeout=_TRANSFER_TIMEOUT,
-        )
-        return res.data
+        t = await self._transfer("import", sandbox_id, {"path": path, "file_id": file_id})
+        run = await self._await_transfer("import", path, _transfer_run(t, "import", path))
+        return await self._settle("import", path, t, run)
 
     async def export_file(self, sandbox_id: str, path: str) -> SandboxFileTransferDTO:
         """See SandboxesAPI.export_file."""
+        t = await self._transfer("export", sandbox_id, {"path": path})
+        run = await self._await_transfer("export", path, _transfer_run(t, "export", path))
+        return await self._settle("export", path, t, run)
+
+    async def _transfer(
+        self, what: str, sandbox_id: str, body: Dict[str, Any]
+    ) -> SandboxFileTransferDTO:
         res = await self._client._request(
-            "post",
-            f"{_files_path(sandbox_id)}/export",
-            data={"path": path},
-            timeout=_TRANSFER_TIMEOUT,
+            "post", f"{_files_path(sandbox_id)}/{what}", data=body, timeout=_TRANSFER_TIMEOUT
         )
         return res.data
+
+    async def _await_transfer(
+        self, what: str, path: str, run: Optional[SandboxExecRun]
+    ) -> Optional[SandboxExecRun]:
+        """See SandboxesAPI._await_transfer."""
+        if run is None:
+            return None
+        run = await self._follow(run, time.monotonic() + _TRANSFER_TIMEOUT)
+        if not _run_finished(run):
+            raise _unfinished_transfer(what, path, run)
+        return run
+
+    async def _settle(
+        self, what: str, path: str, t: SandboxFileTransferDTO, run: Optional[SandboxExecRun]
+    ) -> SandboxFileTransferDTO:
+        """See SandboxesAPI._settle."""
+        if run is not None and not _run_ok(run):
+            stderr = (await self._tails(run["id"])).text("stderr")
+            raise _failed_transfer(what, path, run, stderr)
+        return _settled(t, run)
 
     async def read_file(self, sandbox_id: str, path: str) -> bytes:
         """See SandboxesAPI.read_file."""
         files = _require_files(self._files, "read_file", "AsyncSandboxesAPI")
-        t = await self.export_file(sandbox_id, path)
+        t = await self._transfer("export", sandbox_id, {"path": path})
+        run = await self._await_transfer("export", path, _transfer_run(t, "export", path))
         try:
+            await self._settle("export", path, t, run)
             return await _aio_download(_download_url(t, path), path)
         finally:
             await _adiscard(files, _transfer_file_id(t))
@@ -671,7 +878,14 @@ class AsyncSandboxesAPI:
 
         file = await files.upload(data, UploadFileOptions(filename=_upload_name(path)))
         try:
-            return await self.import_file(sandbox_id, path, file["id"])
+            t = await self._transfer("import", sandbox_id, {"path": path, "file_id": file["id"]})
+            run = _transfer_run(t, "import", path)
+        except BaseException:
+            await _adiscard(files, file["id"])
+            raise
+        run = await self._await_transfer("import", path, run)
+        try:
+            return await self._settle("import", path, t, run)
         finally:
             await _adiscard(files, file["id"])
 
