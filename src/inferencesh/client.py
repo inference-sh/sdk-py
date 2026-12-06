@@ -653,12 +653,6 @@ class Inference:
         if resp.status_code == 204:
             return Response(None)
 
-        # A held request (exec wait, file import/export) answers 200 before its
-        # outcome; when it fails, the body under that 200 is a problem.
-        held_status = _problem_status(payload)
-        if held_status is not None:
-            raise APIError(held_status, _error_detail(payload, response_text), response_text)
-
         # V3 envelope: unwrap {"data": <dto>, "messages": [...]}
         if isinstance(payload, dict) and "data" in payload:
             messages = payload.get("messages")
@@ -1302,12 +1296,6 @@ class AsyncInference:
                 if resp.status == 204:
                     return Response(None)
 
-                # A held request answers 200 before its outcome; a failure is a problem under it.
-                held_status = _problem_status(payload)
-                if held_status is not None:
-                    detail = _error_detail(payload, response_text)
-                    raise APIError(held_status, detail, response_text)
-
                 # V3 envelope: unwrap {"data": <dto>, "messages": [...]}
                 if isinstance(payload, dict) and "data" in payload:
                     messages = payload.get("messages")
@@ -1759,19 +1747,6 @@ class AsyncInference:
             raise RuntimeError("Failed to create session: no session_id returned")
         return AsyncSessionHandle(self, app, session_id)
 # --------------- small async utilities ---------------
-def _problem_status(payload: Any) -> Optional[int]:
-    """The status of a problem+json body (RFC 9457): a dict with an int
-    ``status`` of 400 or more and a ``title``, ``detail`` or ``type``."""
-    if not isinstance(payload, dict):
-        return None
-    status = payload.get("status")
-    if not isinstance(status, int) or isinstance(status, bool) or status < 400:
-        return None
-    if not any(isinstance(payload.get(k), str) for k in ("title", "detail", "type")):
-        return None
-    return status
-
-
 def _error_detail(payload: Any, response_text: str) -> str:
     """The message of a problem body: its detail, else its title."""
     if payload and isinstance(payload, dict):
