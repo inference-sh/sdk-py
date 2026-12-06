@@ -28,6 +28,11 @@ if TYPE_CHECKING:
     from .files import FilesAPI, AsyncFilesAPI
 
 
+def _stop_body(force: bool) -> Optional[Dict[str, Any]]:
+    """The stop body: none for a plain (draining) stop, {"force": true} to stop at once."""
+    return {"force": True} if force else None
+
+
 # TODO(models): use the generated types once the models release carries them
 # (go/models has ExecRunDTO and ExecRunWaitDTO; the SDK output does not yet).
 
@@ -209,10 +214,14 @@ class SandboxesAPI:
         """Start a stopped sandbox. Its disk is new; its remote is the same."""
         return self._client._request("post", f"/sandboxes/{sandbox_id}/start")
 
-    def stop(self, sandbox_id: str) -> Response:
-        """Stop a sandbox. The record and its remote stay."""
+    def stop(self, sandbox_id: str, force: bool = False) -> Response:
+        """Stop a sandbox. The record and its remote stay.
+
+        A plain stop lets running commands finish, for up to 2 minutes, and
+        refuses new ones meanwhile. ``force=True`` stops it at once, ending them.
+        """
         self._remote_ids.pop(sandbox_id, None)
-        return self._client._request("post", f"/sandboxes/{sandbox_id}/stop")
+        return self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force))
 
     def delete(self, sandbox_id: str) -> Response:
         """Stop a sandbox, then remove the record and its remote."""
@@ -456,10 +465,10 @@ class AsyncSandboxesAPI:
         """See SandboxesAPI.start."""
         return await self._client._request("post", f"/sandboxes/{sandbox_id}/start")
 
-    async def stop(self, sandbox_id: str) -> Response:
+    async def stop(self, sandbox_id: str, force: bool = False) -> Response:
         """See SandboxesAPI.stop."""
         self._remote_ids.pop(sandbox_id, None)
-        return await self._client._request("post", f"/sandboxes/{sandbox_id}/stop")
+        return await self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force))
 
     async def delete(self, sandbox_id: str) -> Response:
         """See SandboxesAPI.delete."""

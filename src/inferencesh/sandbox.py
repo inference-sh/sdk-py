@@ -630,9 +630,13 @@ class Sandbox:
             self.ready(timeout)
         return self
 
-    def stop(self) -> "Sandbox":
-        """Stop the sandbox. The record stays; ``start()`` runs it again."""
-        self._dto = _call(f"stopping sandbox {self.id}", lambda: self._api.stop(self.id).data)
+    def stop(self, force: bool = False) -> "Sandbox":
+        """Stop the sandbox. The record stays; ``start()`` runs it again.
+
+        Running commands finish first, for up to 2 minutes; ``force=True``
+        stops it at once, ending them.
+        """
+        self._dto = _call(f"stopping sandbox {self.id}", lambda: self._api.stop(self.id, force=force).data)
         return self
 
     def delete(self) -> None:
@@ -944,8 +948,8 @@ class AsyncSandbox:
             await self.ready(timeout)
         return self
 
-    async def stop(self) -> "AsyncSandbox":
-        res = await _acall(f"stopping sandbox {self.id}", self._api.stop(self.id))
+    async def stop(self, force: bool = False) -> "AsyncSandbox":
+        res = await _acall(f"stopping sandbox {self.id}", self._api.stop(self.id, force=force))
         self._dto = res.data
         return self
 

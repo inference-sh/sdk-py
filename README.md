@@ -715,6 +715,7 @@ with Sandbox.create(name="build", vcpus=2, memory_mib=4096) as sb:  # waits unti
 - `sb.run(cmd, cwd=, env=, timeout=, stdin=, background=)`: a string runs through `sh -c`, a list (`["ls", "-la"]`) runs as given. `timeout` is seconds. It waits for the sandbox to be ready first.
 - `Sandbox.get("build")` finds one by id, remote id or name; `Sandbox.list()` returns all of yours.
 - `sb.stop()`, `sb.start()`, `sb.delete()`, `sb.refresh()`; `sb.id`, `sb.name`, `sb.status`, `sb.info`.
+- `sb.stop()` lets running commands finish, for up to 2 minutes, and refuses new ones meanwhile; `sb.stop(force=True)` stops at once, ending them. Leaving the `with` block is a plain stop. `client.sandboxes.stop(id, force=True)` is the same call.
 - `Sandbox.create(keep=True)` is not stopped when the `with` block exits. Without `with`, call `sb.stop()` yourself.
 - Failures raise `SandboxError` (`status_code` when the API refused); `CommandError` carries the `Result`.
 - With an explicit client, pass `client=`: `Sandbox.create(name="build", client=client)`, `Sandbox.get("build", client=client)`.
