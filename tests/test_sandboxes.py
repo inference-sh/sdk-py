@@ -222,6 +222,8 @@ async def test_start_stop(wire, mode, method):
     await call(getattr(api(mode), method)("sb-1"))
     assert wire.calls[0]["method"] == "POST"
     assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb-1/{method}"
+    if method == "stop":
+        assert wire.calls[0]["body"] is None
 
 
 async def test_stop_sends_force_only_when_asked(wire, mode):
@@ -344,13 +346,15 @@ async def test_exec_looks_the_remote_up_again_once(wire, mode, status):
     assert wire.calls[4]["url"] == f"{BASE}/remotes/rm2/execs?wait=60"
 
 
-async def test_stop_forgets_the_remote_id(wire, mode):
+@pytest.mark.parametrize("force", [False, True])
+async def test_stop_forgets_the_remote_id(wire, mode, force):
     sandboxes = api(mode)
     wire.ok(RUNNING)
     wire.ok({"run": {"id": "ex1", "status": "exited"}, "stdout": "", "stderr": ""})
     await call(sandboxes.exec("sb1", "true"))
     wire.ok({"id": "sb1"})
-    await call(sandboxes.stop("sb1"))
+    await call(sandboxes.stop("sb1", force=force))
+    assert wire.calls[-1]["body"] == ({"force": True} if force else None)
     wire.ok({"id": "sb1", "status": "stopped", "remote_id": "rm1"})
     with pytest.raises(SandboxError, match="stopped, not running"):
         await call(sandboxes.exec("sb1", "true"))
@@ -857,12 +861,12 @@ async def test_stop_start_waits_refresh_delete(wire, mode):
     assert (await call(sb.refresh())).name == "renamed"
     wire.status(204)
     await call(sb.delete())
-    assert [(c["method"], c["url"]) for c in wire.calls] == [
-        ("POST", f"{BASE}/sandboxes/sb1/stop"),
-        ("POST", f"{BASE}/sandboxes/sb1/start"),
-        ("GET", f"{BASE}/sandboxes/sb1"),
-        ("GET", f"{BASE}/sandboxes/sb1"),
-        ("DELETE", f"{BASE}/sandboxes/sb1"),
+    assert [(c["method"], c["url"], c.get("body")) for c in wire.calls] == [
+        ("POST", f"{BASE}/sandboxes/sb1/stop", None),
+        ("POST", f"{BASE}/sandboxes/sb1/start", None),
+        ("GET", f"{BASE}/sandboxes/sb1", None),
+        ("GET", f"{BASE}/sandboxes/sb1", None),
+        ("DELETE", f"{BASE}/sandboxes/sb1", None),
     ]
 
 
