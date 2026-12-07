@@ -26,6 +26,10 @@ class InternalToolsConfig(TypedDict, total=False):
     remote: Optional[bool]
     knowledge: Optional[bool]
     wait: Optional[bool]
+    # Jobs lets the agent start sub-agents as background jobs (the
+    # background argument of its agent tools) and gives it job_list and
+    # job_stop. Opt-in.
+    jobs: Optional[bool]
     # Credentials offers credentials_search and credentials_ask: the agent
     # reads which logins the person running it has, finds a provider, and
     # asks them to connect one in the chat. Opt-in.
@@ -712,6 +716,13 @@ class CredentialConnectRequest(TypedDict, total=False):
     scopes: List[str]
     api_key: str
     metadata: Dict[str, Any]
+    # Fields are the method's login fields (CredentialMethodDTO.Fields
+    # marked login), by key: the settings the provider verifies and keeps
+    # on the login's row (a GCP project's id, number and service account).
+    # Given again while the login is connected, they replace its settings
+    # after the same verification: a setting is changed by editing the
+    # login. Never saved as secrets.
+    fields: Dict[str, str]
     # ConnectionScope is who the resulting credential belongs to:
     # "user" (just me) or "team" (shared with the team — requires team
     # admin). Empty = the provider's default. Distinct from Scopes, which
@@ -1475,6 +1486,14 @@ class ChatAgentDTO(TypedDict, total=False):
     agent_version_id: str
     agent_version: Optional[AgentVersionDTO]
 
+# ChatLastMessageDTO is a chat's latest message as a chat list shows it:
+# who wrote it (user or assistant), the start of its text on one line, and
+# when it was written.
+class ChatLastMessageDTO(TypedDict, total=False):
+    role: ChatMessageRole
+    text: str
+    created_at: str
+
 # PolicyRuleDTO is one rule, typed form Kind[selector](specifier).
 class PolicyRuleDTO(TypedDict, total=False):
     id: str
@@ -1689,7 +1708,11 @@ class CredentialConfigDTO(TypedDict, total=False):
     instructions: str
     docs_url: str
     secret_fields: List[SecretFieldConfig]
-    allows_byok: bool
+    # PlatformProvided: the platform supplies this provider (a connected
+    # api_key login or OAuth app of its own), so a team's own credential of
+    # it is BYOK and needs feature:byok. False for a provider the platform
+    # supplies nothing for, an MCP server's provider and custom.
+    platform_provided: bool
     # ExpiresAfterDays is how long a saved key lasts, in days: a key counts
     # as expired that long after it is saved (its credential's expires_at).
     # 0 is never.
@@ -1769,6 +1792,11 @@ class SecretFieldConfig(TypedDict, total=False):
     # Plain: the value is not a secret (shared.SecretField.Plain), a
     # setting the form may show as typed.
     plain: bool
+    # Login: the value is a setting of the login itself (a GCP project's
+    # id): given with the connect (CredentialConnectRequest.Fields),
+    # verified by the provider and kept on the login's row, its one copy;
+    # never saved as a secret. A login field is plain.
+    login: bool
     # Pattern is the method field's pattern (shared.SecretField.Pattern).
     pattern: str
 
@@ -4064,6 +4092,13 @@ AuthMethod = TypedDict('AuthMethod', {
     # type=web_server on the code exchange, type=refresh on a refresh).
     # Values are templates. Empty = none.
     'token_params': 'Dict[str, Dict[str, str]]',
+    # ExchangeGrant is a grant the token a code buys is traded for at once,
+    # at the token endpoint, for a server whose sign-in hands out a token
+    # that lasts hours and no refresh token (Meta's fb_exchange_token: a
+    # 1-2 hour token for a 60-day one). Its fields are
+    # TokenParams[ExchangeGrant], which read the first answer as
+    # {{token.access_token}}. The login keeps the second token. Empty = none.
+    'exchange_grant': 'str',
     # Headers go on every request to the provider (User-Agent for Reddit,
     # Notion-Version); values are templates ({{client_id}} for Twitch's
     # Client-Id).
@@ -4164,6 +4199,10 @@ class ChatBackgroundEvent(TypedDict, total=False):
     exit_code: Optional[int]
     # ToolInvocationID is the tool call that started it.
     tool_invocation_id: str
+    # AgentJobID is set when the work was a background job the agent
+    # started here (models.AgentJob), not work a harness left running;
+    # TaskID then carries the same id.
+    agent_job_id: str
 
 # ChatRunEvent is how a run ended, on a run_ended event.
 class ChatRunEvent(TypedDict, total=False):
@@ -5362,6 +5401,11 @@ class CredentialDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # on a config's app when it is the caller's workspace's own (which of
     # its keys are set) and on the admin provider tree.
     secrets: List[CredentialSecretRef]
+    # Fields are the login's own settings (SecretFieldConfig.Login) as its
+    # provider reads them off the row, by field key: what the form that
+    # edits them starts from. Filled on a config's logins the caller's
+    # workspace holds; never on a managed view, never a secret.
+    fields: Dict[str, str]
 
 # EngineDTO is the full API response for an engine.
 class EngineDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -5915,6 +5959,9 @@ class ChatDTO(BaseModelDTO, PermissionModelDTO, ProjectModelDTO, TypedDict, tota
     # apps, else api, trigger, integration, openai_client, embed, hook,
     # subagent or branch. GET /chats filters on it.
     origin: ChatOrigin
+    # LastMessage is the start of the latest text a person or the agent
+    # wrote in the chat, for a chat list. Absent until the chat has one.
+    last_message: Optional[ChatLastMessageDTO]
 
 # Widget is an A2UI surface stored on a ToolInvocation.
 # Alias of shared.A2UISurface so the type generation pipeline picks it up.
@@ -7550,7 +7597,6 @@ class ContentRating(str, Enum):
 # Credential.Provider is a plain string; cast with string(...) when assigning.
 class CredentialProvider(str, Enum):
     GOOGLE = "google"
-    GOOGLE_SA = "google-sa"
     SLACK = "slack"
     NOTION = "notion"
     GIT_HUB = "github"
