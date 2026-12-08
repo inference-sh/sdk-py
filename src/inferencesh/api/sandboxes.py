@@ -17,11 +17,13 @@ from urllib.parse import quote
 from ..models.errors import APIError
 from ..models.response import Response
 from ..types import (
+    AddSandboxGrantsRequest,
     CreateSandboxRequest,
     CursorListRequest,
     SandboxCredential,
     SandboxDTO,
     SandboxFileTransferDTO,
+    SandboxGrantRequestBody,
     SandboxStatus,
 )
 
@@ -470,7 +472,7 @@ class SandboxesAPI:
         """Add logins to a sandbox made already, in the shape create takes
         (``[{"slug": "github-app", "mode": "ask"}]``). Owner only. A running box
         gets them without a restart. Response wraps the grants of them."""
-        return self._client._request("post", _grants_path(sandbox_id), data={"credentials": credentials})
+        return self._client._request("post", _grants_path(sandbox_id), data=AddSandboxGrantsRequest(credentials=credentials))
 
     def revoke_grant(self, sandbox_id: str, provider: str) -> Response:
         """Take a provider's login (its slug) away from a sandbox. Owner only.
@@ -485,7 +487,7 @@ class SandboxesAPI:
         already, asked (with ``interrupt_id``) while the owner decides. Asking
         again while an ask is open answers the same one.
         """
-        return self._client._request("post", f"{_grants_path(sandbox_id)}/requests", data={"provider": provider})
+        return self._client._request("post", f"{_grants_path(sandbox_id)}/requests", data=SandboxGrantRequestBody(provider=provider))
 
     def limits(self) -> Response:
         """What the team may run now, and the sizes one sandbox may ask for.
@@ -679,7 +681,7 @@ class AsyncSandboxesAPI:
 
     async def add_grants(self, sandbox_id: str, credentials: List[SandboxCredential]) -> Response:
         """See SandboxesAPI.add_grants."""
-        return await self._client._request("post", _grants_path(sandbox_id), data={"credentials": credentials})
+        return await self._client._request("post", _grants_path(sandbox_id), data=AddSandboxGrantsRequest(credentials=credentials))
 
     async def revoke_grant(self, sandbox_id: str, provider: str) -> Response:
         """See SandboxesAPI.revoke_grant."""
@@ -688,7 +690,7 @@ class AsyncSandboxesAPI:
     async def request_grant(self, sandbox_id: str, provider: str) -> Response:
         """See SandboxesAPI.request_grant."""
         return await self._client._request(
-            "post", f"{_grants_path(sandbox_id)}/requests", data={"provider": provider}
+            "post", f"{_grants_path(sandbox_id)}/requests", data=SandboxGrantRequestBody(provider=provider)
         )
 
     async def limits(self) -> Response:
