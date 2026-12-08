@@ -1870,6 +1870,9 @@ class EgressGrantDTO(TypedDict, total=False):
     host: str
     # Reason is why it was declined or ended.
     reason: EgressGrantReason
+    # InterruptID is the open ask while asked: the interrupt its owner
+    # answers (POST /interrupts/{id}/resolve).
+    interrupt_id: str
     created_at: str
     updated_at: str
     ended_at: Optional[str]
@@ -2917,6 +2920,14 @@ class StartSandboxRequest(TypedDict, total=False):
     # kept disk stays valid; a disk made over the old image is dropped,
     # and it starts on a new one.
     upgrade_image: bool
+
+# StopSandboxRequest is POST /sandboxes/{id}/stop; the body is optional.
+class StopSandboxRequest(TypedDict, total=False):
+    # Force stops the box now, killing the commands still running on it.
+    # Without it the sandbox takes no new commands and stops once those
+    # running end, or after a grace of 2 minutes with them still running
+    # (status_reason says which it waits for).
+    force: bool
 
 # CreateSandboxRequest is POST /sandboxes. Sizes left at zero take the
 # defaults.
@@ -6297,6 +6308,13 @@ class EgressGrantSource(str, Enum):
     OWNER_APPROVAL = "owner_approval"
     CONNECTED_OFFER = "connected_offer"
     RECONNECT = "reconnect"
+    # EgressGrantSourceOwnerAdded: the owner added the login to a sandbox
+    # made already (POST /sandboxes/{id}/grants).
+    OWNER_ADDED = "owner_added"
+    # EgressGrantSourceBoxRequest: the sandbox's box asked its owner for
+    # the login (POST /sandboxes/{id}/grants/requests); allowed only once
+    # the owner approves.
+    BOX_REQUEST = "box_request"
 
 class EgressGrantReason(str, Enum):
     DECLINED = "declined"
@@ -6403,6 +6421,12 @@ class EngineCapability(str, Enum):
     # sent none (EngineCapabilities.Takes), and a task that may get one
     # requires it.
     EGRESS_HOST_ANY = "egress_host_any"
+    # EngineCapabilityEgressGrantPush: the engine takes egress_grant
+    # (WsEgressGrantPayload): pending bindings added to a running
+    # sandbox's box at once, as a lookup answer's are, its lookup memo for
+    # their hosts forgotten. Any other engine gets them at the box's next
+    # lookup or start.
+    EGRESS_GRANT_PUSH = "egress_grant_push"
 
 # MaxOvercommit and MaxCPUSlots bound what EngineCapacityPolicy may say.
 class EngineCapacityLimit(IntEnum):
@@ -6466,6 +6490,10 @@ class ErrorCode(str, Enum):
     # the account.
     ACCOUNT_DEACTIVATED = "account_deactivated"
     ACCOUNT_BANNED = "account_banned"
+    # ErrorCodeSSORequired (403): the account's organization enforces its
+    # SAML single sign-on, so a sign-in by any other method (magic link,
+    # OAuth) is refused. Sign in through the organization's SSO.
+    SSO_REQUIRED = "sso_required"
     # ErrorCodePublishQuarantined (403): the account may not make the row
     # public or unlisted yet: it is new (younger than 72 hours), its email
     # is not verified, or it is flagged (abuse.CheckPublish). Meta is
@@ -6571,7 +6599,7 @@ class ErrorCode(str, Enum):
     # already has an open request for it.
     ALREADY_ENTITLED = "already_entitled"
     REQUEST_OPEN = "request_open"
-    # ErrorCodeNothingToInvoice (409): a statement was asked for a payer
+    # ErrorCodeNothingToInvoice (409): a usage invoice was asked for a payer
     # that owes nothing beyond its open invoices (GET /admin/invoices/preview
     # shows the due amount).
     NOTHING_TO_INVOICE = "nothing_to_invoice"
@@ -6592,6 +6620,10 @@ class ErrorCode(str, Enum):
     # so a caller who does not own it is not served it. One answer whatever
     # took it down.
     LISTING_NOT_LIVE = "listing_not_live"
+    # VersionNotReviewed (403): the caller named a version (a pin) of an
+    # app, agent or skill listed in the store that store review did not
+    # pass, and does not own it. Pin a reviewed version or @live.
+    VERSION_NOT_REVIEWED = "version_not_reviewed"
     APP_MAINTENANCE = "app_maintenance"
     INVALID_TRANSITION = "invalid_transition"
     # Maintenance (503, Retry-After): the platform is draining for
@@ -6686,6 +6718,10 @@ class RequirementType(str, Enum):
     # RequirementTypeVariable: an environment variable the app declares
     # under vars: that the team has not set and the app gives no default.
     VARIABLE = "variable"
+    # RequirementTypeNotGranted: asked with a sandbox's own token, the
+    # sandbox's owner has the login but has not added it to this sandbox
+    # (its egress grants). The box asks for it (SetupActionRequestGrant).
+    NOT_GRANTED = "not_granted"
 
 class SetupActionType(str, Enum):
     SETUP_ACTION_ADD_SECRET = "add_secret"
@@ -6694,6 +6730,10 @@ class SetupActionType(str, Enum):
     # SetupActionAddVariable: set the team's variable RequirementError.Key
     # (PUT /variables/{key}).
     SETUP_ACTION_ADD_VARIABLE = "add_variable"
+    # SetupActionRequestGrant: ask the sandbox's owner to add Provider's
+    # login to the sandbox (POST /sandboxes/{id}/grants/requests; belt
+    # sandbox credentials request <provider>).
+    SETUP_ACTION_REQUEST_GRANT = "request_grant"
 
 class SandboxStatus(str, Enum):
     PENDING = "pending"
@@ -7236,6 +7276,17 @@ class InterruptResourceType(str, Enum):
     # meta an EgressLoginAskMeta naming the Secret and the Approver. It may
     # have no run and no chat (run_id, chat_id "").
     INTERRUPT_RESOURCE_SECRET_SEND = "secret_send"
+    # InterruptResourceSandboxLogin asks a sandbox's owner whether its box
+    # gets one of their logins, when no agent's call runs there to ask on (a
+    # sandbox made with belt or an SDK): on first use of a login its
+    # credentials list as ask, or when the box asks for one
+    # (POST /sandboxes/{id}/grants/requests). Its ResourceID is
+    # "<sandbox id>|<provider>" (SandboxLoginResourceID), one pending per
+    # pair; its reason is InterruptReasonEgressLogin, its meta an
+    # EgressLoginAskMeta naming the owner as Approver. It has no run and no
+    # chat: the owner is notified and emailed. Allow gives the login to the
+    # sandbox, deny declines it for the sandbox's life.
+    INTERRUPT_RESOURCE_SANDBOX_LOGIN = "sandbox_login"
     INTERRUPT_RESOURCE_TOOL_INVOCATION = "tool_invocation"
     INTERRUPT_RESOURCE_HOOK_EVENT = "hook_event"
 
