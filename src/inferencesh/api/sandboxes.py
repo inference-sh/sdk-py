@@ -19,6 +19,7 @@ from ..models.response import Response
 from ..types import (
     CreateSandboxRequest,
     CursorListRequest,
+    SandboxCredential,
     SandboxDTO,
     SandboxFileTransferDTO,
     SandboxStatus,
@@ -111,6 +112,10 @@ def _q(value: str) -> str:
 
 def _files_path(sandbox_id: str) -> str:
     return f"/sandboxes/{_q(sandbox_id)}/files"
+
+
+def _grants_path(sandbox_id: str) -> str:
+    return f"/sandboxes/{_q(sandbox_id)}/grants"
 
 
 def _check_wait(wait: Any) -> int:
@@ -452,6 +457,36 @@ class SandboxesAPI:
         finally:
             _discard(files, file["id"])
 
+    def list_grants(self, sandbox_id: str) -> Response:
+        """The sandbox's logins (its egress grants).
+
+        Returns:
+            Response wrapping a list of EgressGrantDTO: each provider, its mode
+            and state; an asked grant carries ``interrupt_id``, the owner's open ask.
+        """
+        return self._client._request("get", _grants_path(sandbox_id))
+
+    def add_grants(self, sandbox_id: str, credentials: List[SandboxCredential]) -> Response:
+        """Add logins to a sandbox made already, in the shape create takes
+        (``[{"slug": "github-app", "mode": "ask"}]``). Owner only. A running box
+        gets them without a restart. Response wraps the grants of them."""
+        return self._client._request("post", _grants_path(sandbox_id), data={"credentials": credentials})
+
+    def revoke_grant(self, sandbox_id: str, provider: str) -> Response:
+        """Take a provider's login (its slug) away from a sandbox. Owner only.
+        Response wraps the ended grant."""
+        return self._client._request("delete", f"{_grants_path(sandbox_id)}/{_q(provider)}")
+
+    def request_grant(self, sandbox_id: str, provider: str) -> Response:
+        """Ask the sandbox's owner for a provider's login.
+
+        Only with the sandbox's own token (from inside the box); it never
+        grants. Response wraps the grant: allowed when the box has the login
+        already, asked (with ``interrupt_id``) while the owner decides. Asking
+        again while an ask is open answers the same one.
+        """
+        return self._client._request("post", f"{_grants_path(sandbox_id)}/requests", data={"provider": provider})
+
     def limits(self) -> Response:
         """What the team may run now, and the sizes one sandbox may ask for.
 
@@ -637,6 +672,24 @@ class AsyncSandboxesAPI:
             return await self.import_file(sandbox_id, path, file["id"])
         finally:
             await _adiscard(files, file["id"])
+
+    async def list_grants(self, sandbox_id: str) -> Response:
+        """See SandboxesAPI.list_grants."""
+        return await self._client._request("get", _grants_path(sandbox_id))
+
+    async def add_grants(self, sandbox_id: str, credentials: List[SandboxCredential]) -> Response:
+        """See SandboxesAPI.add_grants."""
+        return await self._client._request("post", _grants_path(sandbox_id), data={"credentials": credentials})
+
+    async def revoke_grant(self, sandbox_id: str, provider: str) -> Response:
+        """See SandboxesAPI.revoke_grant."""
+        return await self._client._request("delete", f"{_grants_path(sandbox_id)}/{_q(provider)}")
+
+    async def request_grant(self, sandbox_id: str, provider: str) -> Response:
+        """See SandboxesAPI.request_grant."""
+        return await self._client._request(
+            "post", f"{_grants_path(sandbox_id)}/requests", data={"provider": provider}
+        )
 
     async def limits(self) -> Response:
         """See SandboxesAPI.limits."""

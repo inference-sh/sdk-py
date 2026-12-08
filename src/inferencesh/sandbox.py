@@ -65,6 +65,8 @@ __all__ = [
     "AsyncSandbox",
     "SandboxFiles",
     "AsyncSandboxFiles",
+    "SandboxCredentials",
+    "AsyncSandboxCredentials",
     "Process",
     "AsyncProcess",
     "Result",
@@ -79,6 +81,8 @@ T = TypeVar("T")
 Command = Union[str, Sequence[str]]
 Env = Union[Mapping[str, str], Sequence[str]]
 Content = Union[bytes, bytearray, memoryview, str]
+#: A login as create takes it: a provider slug, or ``{"slug": ..., "mode": "ask"}``.
+Credential = Union[str, Mapping[str, Any]]
 #: Anything that carries the sandboxes API: a client, or the API itself.
 SandboxClient = Union["Inference", SandboxesAPI]
 AsyncSandboxClient = Union["AsyncInference", AsyncSandboxesAPI]
@@ -469,6 +473,46 @@ class SandboxFiles:
         _call(f"deleting {path}", lambda: self._api.delete_file(self._sb.id, path))
 
 
+def _credential_list(credentials: Sequence[Credential]) -> List[Dict[str, Any]]:
+    out = [{"slug": c} if isinstance(c, str) else dict(c) for c in credentials]
+    if not out:
+        raise SandboxError('add needs a login: a provider slug or {"slug": ..., "mode": ...}')
+    return out
+
+
+class SandboxCredentials:
+    """The sandbox's logins, its egress grants (``sb.credentials``).
+
+    The owner adds and revokes them; the box itself can only ask for one
+    (``request``). None of these wait for the sandbox to run.
+    """
+
+    def __init__(self, sandbox: "Sandbox", api: SandboxesAPI) -> None:
+        self._sb = sandbox
+        self._api = api
+
+    def list(self) -> List[Dict[str, Any]]:
+        """Every grant: provider, mode, state; an asked one carries ``interrupt_id``."""
+        return _call("listing logins", lambda: self._api.list_grants(self._sb.id).data or [])
+
+    def add(self, *credentials: Credential) -> List[Dict[str, Any]]:
+        """Add logins, in the shape create takes: a provider slug, or
+        ``{"slug": ..., "mode": "ask"}`` (given on first use, once approved).
+        A running box gets them without a restart. Owner only."""
+        creds = _credential_list(credentials)
+        return _call("adding logins", lambda: self._api.add_grants(self._sb.id, creds).data or [])  # type: ignore[arg-type]
+
+    def revoke(self, provider: str) -> Dict[str, Any]:
+        """Take a provider's login away from the sandbox. Owner only."""
+        return _call(f"revoking {provider}", lambda: self._api.revoke_grant(self._sb.id, provider).data)
+
+    def request(self, provider: str) -> Dict[str, Any]:
+        """Ask the owner for a provider's login. Works only with the sandbox's
+        own token (inside the box); it never grants. The answer is asked (with
+        ``interrupt_id``) while the owner decides, allowed if the box has it."""
+        return _call(f"requesting {provider}", lambda: self._api.request_grant(self._sb.id, provider).data)
+
+
 class Sandbox(_SandboxBase):
     """A sandbox: a box on our engines you run commands on.
 
@@ -487,6 +531,8 @@ class Sandbox(_SandboxBase):
         super().__init__(api, dto, keep)
         #: Files on the sandbox.
         self.files = SandboxFiles(self, api)
+        #: The sandbox's logins: list, add, revoke, request.
+        self.credentials = SandboxCredentials(self, api)
 
     @classmethod
     def create(
@@ -781,6 +827,31 @@ class AsyncSandboxFiles:
         await _acall(f"deleting {path}", self._api.delete_file(self._sb.id, path))
 
 
+class AsyncSandboxCredentials:
+    """See SandboxCredentials."""
+
+    def __init__(self, sandbox: "AsyncSandbox", api: AsyncSandboxesAPI) -> None:
+        self._sb = sandbox
+        self._api = api
+
+    async def list(self) -> List[Dict[str, Any]]:
+        res = await _acall("listing logins", self._api.list_grants(self._sb.id))
+        return res.data or []
+
+    async def add(self, *credentials: Credential) -> List[Dict[str, Any]]:
+        creds = _credential_list(credentials)
+        res = await _acall("adding logins", self._api.add_grants(self._sb.id, creds))  # type: ignore[arg-type]
+        return res.data or []
+
+    async def revoke(self, provider: str) -> Dict[str, Any]:
+        res = await _acall(f"revoking {provider}", self._api.revoke_grant(self._sb.id, provider))
+        return res.data
+
+    async def request(self, provider: str) -> Dict[str, Any]:
+        res = await _acall(f"requesting {provider}", self._api.request_grant(self._sb.id, provider))
+        return res.data
+
+
 class AsyncSandbox(_SandboxBase):
     """Async ``Sandbox``: ``async with await AsyncSandbox.create(...) as sb``."""
 
@@ -791,6 +862,7 @@ class AsyncSandbox(_SandboxBase):
     def __init__(self, api: AsyncSandboxesAPI, dto: Dict[str, Any], keep: bool = False) -> None:
         super().__init__(api, dto, keep)
         self.files = AsyncSandboxFiles(self, api)
+        self.credentials = AsyncSandboxCredentials(self, api)
 
     @classmethod
     async def create(

@@ -492,6 +492,42 @@ async def test_limits(wire, mode):
     assert wire.calls[0]["url"] == f"{BASE}/sandboxes/limits"
 
 
+GRANT = {"id": "g1", "provider": "github-app", "mode": "ask", "state": "asked", "interrupt_id": "int1"}
+
+
+async def test_list_grants(wire, mode):
+    wire.ok([GRANT])
+    res = await call(api(mode).list_grants("sb1"))
+    assert res.data == [GRANT]
+    assert wire.calls == [{"method": "GET", "url": f"{BASE}/sandboxes/sb1/grants", "body": None}]
+
+
+async def test_add_grants_sends_the_credentials_create_takes(wire, mode):
+    wire.ok([GRANT])
+    await call(api(mode).add_grants("sb1", [{"slug": "github-app", "mode": "ask"}]))  # type: ignore[list-item]
+    assert wire.calls == [{
+        "method": "POST",
+        "url": f"{BASE}/sandboxes/sb1/grants",
+        "body": {"credentials": [{"slug": "github-app", "mode": "ask"}]},
+    }]
+
+
+async def test_revoke_grant(wire, mode):
+    wire.ok({**GRANT, "state": "revoked"})
+    res = await call(api(mode).revoke_grant("sb1", "github-app"))
+    assert res.data["state"] == "revoked"
+    assert wire.calls[0]["method"] == "DELETE"
+    assert wire.calls[0]["url"] == f"{BASE}/sandboxes/sb1/grants/github-app"
+
+
+async def test_request_grant(wire, mode):
+    wire.ok(GRANT)
+    res = await call(api(mode).request_grant("sb1", "gcp"))
+    assert res.data["interrupt_id"] == "int1"
+    assert wire.calls == [{"method": "POST", "url": f"{BASE}/sandboxes/sb1/grants/requests",
+                           "body": {"provider": "gcp"}}]
+
+
 # --------------- the Sandbox handle ---------------
 # Mirrors js/sdk-js src/api/sandbox.test.ts.
 
@@ -946,3 +982,50 @@ def test_client_wires_sandboxes_with_files():
     ac = AsyncInference(api_key="k")
     assert isinstance(ac.sandboxes, AsyncSandboxesAPI)
     assert ac.sandboxes._files is ac.files
+
+
+# --------------- sb.credentials ---------------
+
+async def test_credentials_list(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok([GRANT])
+    assert await call(sb.credentials.list()) == [GRANT]
+    assert (wire.calls[0]["method"], wire.calls[0]["url"]) == ("GET", f"{BASE}/sandboxes/sb1/grants")
+
+
+async def test_credentials_add_takes_slugs_and_dicts(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok([GRANT])
+    await call(sb.credentials.add("github-app", {"slug": "gcp", "mode": "ask"}))
+    assert wire.calls == [{
+        "method": "POST",
+        "url": f"{BASE}/sandboxes/sb1/grants",
+        "body": {"credentials": [{"slug": "github-app"}, {"slug": "gcp", "mode": "ask"}]},
+    }]
+
+
+async def test_credentials_add_nothing_is_refused_before_any_request(wire, mode):
+    sb = await created(wire, mode)
+    with pytest.raises(SandboxError, match="add needs a login"):
+        await call(sb.credentials.add())
+    assert wire.calls == []
+
+
+async def test_credentials_revoke_and_request(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({**GRANT, "state": "revoked"})
+    assert (await call(sb.credentials.revoke("github-app")))["state"] == "revoked"
+    wire.ok({**GRANT, "provider": "gcp"})
+    assert (await call(sb.credentials.request("gcp")))["interrupt_id"] == "int1"
+    assert [(c["method"], c["url"], c["body"]) for c in wire.calls] == [
+        ("DELETE", f"{BASE}/sandboxes/sb1/grants/github-app", None),
+        ("POST", f"{BASE}/sandboxes/sb1/grants/requests", {"provider": "gcp"}),
+    ]
+
+
+async def test_credentials_a_refusal_is_a_sandbox_error(wire, mode):
+    sb = await created(wire, mode)
+    wire.json({"title": "Forbidden", "status": 403, "detail": "only the owner adds logins"}, status=403)
+    with pytest.raises(SandboxError, match="adding logins: HTTP 403") as info:
+        await call(sb.credentials.add("gcp"))
+    assert info.value.status_code == 403

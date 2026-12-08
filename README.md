@@ -719,9 +719,10 @@ with Sandbox.create(name="build", vcpus=2, memory_mib=4096) as sb:  # waits unti
 - `Sandbox.create(keep=True)` is not stopped when the `with` block exits. Without `with`, call `sb.stop()` yourself.
 - Failures raise `SandboxError` (`status_code` when the API refused); `CommandError` carries the `Result`.
 - With an explicit client, pass `client=`: `Sandbox.create(name="build", client=client)`, `Sandbox.get("build", client=client)`.
+- logins (egress grants): `Sandbox.create(credentials=[{"slug": "github-app"}])` gives them at create. on a sandbox made already, the owner calls `sb.credentials.add("github-app", {"slug": "gcp", "mode": "ask"})` (the shape create takes; a running box gets them without a restart), `sb.credentials.list()` and `sb.credentials.revoke("gcp")`. inside the box, with its own token, `sb.credentials.request("gcp")` asks the owner; it never grants, and the answer carries `interrupt_id` while the owner decides.
 - async: `async with await AsyncSandbox.create(name="build") as sb: r = await sb.run("ls")`; `async for chunk in p.output()`.
 
-the id-based layer is `client.sandboxes` (`list`, `get`, `create`, `start`, `stop`, `delete`, `exec`, `start_exec`, `get_exec`, `exec_output`, `kill_exec`, `list_files`, `delete_file`, `import_file`, `export_file`, `read_file`, `read_text_file`, `write_file`, `limits`), returning the API's records:
+the id-based layer is `client.sandboxes` (`list`, `get`, `create`, `start`, `stop`, `delete`, `exec`, `start_exec`, `get_exec`, `exec_output`, `kill_exec`, `list_files`, `delete_file`, `import_file`, `export_file`, `read_file`, `read_text_file`, `write_file`, `list_grants`, `add_grants`, `revoke_grant`, `request_grant`, `limits`), returning the API's records:
 
 ```python
 client = inference()
