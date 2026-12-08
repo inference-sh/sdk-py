@@ -1877,6 +1877,27 @@ class EgressGrantDTO(TypedDict, total=False):
     updated_at: str
     ended_at: Optional[str]
 
+# AddSandboxGrantsRequest is POST /sandboxes/{id}/grants: the owner adds
+# logins to a sandbox made already, as create's credentials do (the same
+# entries, checked the same way): each becomes the sandbox's grant in its
+# mode (auto allowed now, with the login resolved now; ask asked on first
+# use) and joins its credentials, so a restart keeps it. A box running on
+# an engine that takes egress_grant gets the new bindings at once; any
+# other gets them at its next lookup or start. Owner only, scope
+# sandboxes:write; a sandbox's own token never grants itself a login.
+class AddSandboxGrantsRequest(TypedDict, total=False):
+    credentials: List[SandboxCredential]
+
+# SandboxGrantRequestBody is POST /sandboxes/{id}/grants/requests, called
+# with the sandbox's own token: the box asks its owner for Provider's
+# login (a provider slug). It never grants: the owner is asked (a
+# notification and email; answered at POST /interrupts/{id}/resolve), and
+# the answer is the grant's. Asking again while an ask is open returns the
+# same one. The answer is the sandbox's grant of Provider: allowed when it
+# has the login already, asked (InterruptID) while the owner decides.
+class SandboxGrantRequestBody(TypedDict, total=False):
+    provider: str
+
 # EngineConfig holds engine configuration (no gorm tags).
 class EngineConfig(TypedDict, total=False):
     id: str
