@@ -597,6 +597,18 @@ class TestInternalToolsBuilder:
         config = internal_tools().credentials(False).build()
         assert config == {"credentials": False}
 
+    def test_enable_jobs(self):
+        config = internal_tools().jobs().build()
+        assert config == {"jobs": True}
+
+    def test_disable_jobs(self):
+        config = internal_tools().jobs(False).build()
+        assert config == {"jobs": False}
+
+    def test_all_and_none_leave_jobs_unset(self):
+        assert "jobs" not in internal_tools().all().build()
+        assert internal_tools().jobs().none().build()["jobs"] is True
+
     def test_all_and_none_leave_wait_and_credentials_unset(self):
         assert "wait" not in internal_tools().all().build()
         assert "credentials" not in internal_tools().none().build()

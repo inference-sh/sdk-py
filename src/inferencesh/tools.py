@@ -497,6 +497,15 @@ class InternalToolsBuilder:
         self._config["credentials"] = enabled
         return self
 
+    def jobs(self, enabled: bool = True) -> "InternalToolsBuilder":
+        """Enable background jobs (opt-in).
+
+        The agent can start sub-agents with the background argument of its
+        agent tools, and gets job_list and job_stop. Not included in all().
+        """
+        self._config["jobs"] = enabled
+        return self
+
     def all(self) -> "InternalToolsBuilder":
         """Enable all internal tools."""
         self._config["plan"] = True
