@@ -285,9 +285,11 @@ class AgentConfigInput(TypedDict, total=False):
     hooks: List[LifecycleHookConfig]
     output_schema: Optional[Any]
     content_guard: Optional[ContentGuardConfig]
-    # APIScopes is the inference.sh access the sandboxes it makes get:
-    # reads, apps:execute, files:write and apps:write, none the writer
-    # does not hold.
+    # APIScopes is the agent's inference.sh access, for the sandboxes it
+    # makes and for a tool whose auth is the inference provider
+    # (auth: {type: credential, provider: inference}): reads,
+    # apps:execute, files:write and apps:write, and for a tool
+    # store:pricing and store:submit; none the writer does not hold.
     api_scopes: List[Scope]
     # Vault names the agent's vault, by id or by name (stored as the id):
     # a run of it by a member of the agent's team takes its logins and
@@ -846,8 +848,10 @@ class ScopeDefinition(TypedDict, total=False):
     # apps, agents, flows).
     costs_credits: bool
     # Sandbox: a sandbox may be granted it (its inference.sh access,
-    # AgentVersionDTO.APIScopes, CreateSandboxRequest.APIScopes); the
-    # allowlist is models.SandboxMayHold.
+    # CreateSandboxRequest.APIScopes, and what an agent's sandboxes hold
+    # of AgentVersionDTO.APIScopes); the allowlist is
+    # models.SandboxMayHold. An agent version may also declare what only
+    # its tools' calls to this API hold (models.RunTokenMayHold).
     sandbox: bool
 
 # ScopeCategoryDefinition describes a category of scope groups for UI
@@ -1897,6 +1901,17 @@ class AddSandboxGrantsRequest(TypedDict, total=False):
 # has the login already, asked (InterruptID) while the owner decides.
 class SandboxGrantRequestBody(TypedDict, total=False):
     provider: str
+
+# SandboxEnvResponse is GET /sandboxes/{id}/env, called with the
+# sandbox's own token or box key: the placeholder each of its logins
+# travels as, by the name a tool reads it from (GH_TOKEN), for a process
+# a remote_exec did not start (belt sandbox env). Placeholders only,
+# never a value: the gateway swaps a placeholder for its value at egress.
+# The same set every remote_exec's Env carries: the bindings the box's
+# gateway holds (allowed, or asked on first use). ?name= keeps that one
+# name. Empty on an engine that does not take the API's placeholders.
+class SandboxEnvResponse(TypedDict, total=False):
+    env: Dict[str, str]
 
 # EngineConfig holds engine configuration (no gorm tags).
 class EngineConfig(TypedDict, total=False):
@@ -5213,9 +5228,10 @@ class AgentVersionDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # ContentGuard is the agent's tool-result guard; absent is the
     # platform's mode.
     content_guard: Optional[ContentGuardConfig]
-    # APIScopes is the inference.sh access the sandboxes its
-    # sandbox_create makes get, cut to what the run can hand on. Absent:
-    # none.
+    # APIScopes is the agent's inference.sh access: what the sandboxes
+    # its sandbox_create makes get, and what a tool whose auth is the
+    # inference provider calls this API with, cut to what the run can
+    # hand on. Absent: none.
     api_scopes: List[Scope]
     # Vault is the id of the agent's vault: a run of it by a member of the
     # agent's team takes its logins and secrets from this vault alone (a
@@ -5635,6 +5651,11 @@ class InterruptDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # raised. Shown on an ancestor chat (its pending_interrupts), ChatID
     # is the sub-agent's chat, not the one read.
     origin: Optional[InterruptOrigin]
+    # Hold is what it does to the run of the chat it is read on while
+    # pending: "run" and that run waits for the answer, "none" and the run
+    # keeps working beside it. Empty on one raised before holds were
+    # stored.
+    hold: InterruptHold
 
 # SkillDTO for API responses (backward-compatible naming)
 class SkillDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -6448,6 +6469,13 @@ class EngineCapability(str, Enum):
     # their hosts forgotten. Any other engine gets them at the box's next
     # lookup or start.
     EGRESS_GRANT_PUSH = "egress_grant_push"
+    # EngineCapabilityEgressPlaceholders: the engine's gateway puts a
+    # managed sandbox's binding in force with the placeholder the API
+    # sends (BoundSecret.Placeholder) and refuses a malformed one. Only a
+    # sandbox on such an engine is given its placeholders after start
+    # (remote_exec Env, GET /sandboxes/{id}/env): any other engine makes
+    # its own, which the API does not know.
+    EGRESS_PLACEHOLDERS = "egress_placeholders"
 
 # MaxOvercommit and MaxCPUSlots bound what EngineCapacityPolicy may say.
 class EngineCapacityLimit(IntEnum):
@@ -7295,7 +7323,9 @@ class InterruptResourceType(str, Enum):
     # owner has not approved (INF-1404). Its ResourceID is "<secret ref>|<host>",
     # one pending per pair; its reason is InterruptReasonEgressLogin and its
     # meta an EgressLoginAskMeta naming the Secret and the Approver. It may
-    # have no run and no chat (run_id, chat_id "").
+    # have no run and no chat (run_id, chat_id ""), and holds no run
+    # (InterruptHoldNone): it is its owner's question, open for every run
+    # that sends the secret there.
     INTERRUPT_RESOURCE_SECRET_SEND = "secret_send"
     # InterruptResourceSandboxLogin asks a sandbox's owner whether its box
     # gets one of their logins, when no agent's call runs there to ask on (a
@@ -7311,6 +7341,18 @@ class InterruptResourceType(str, Enum):
     INTERRUPT_RESOURCE_TOOL_INVOCATION = "tool_invocation"
     INTERRUPT_RESOURCE_HOOK_EVENT = "hook_event"
 
+class InterruptHold(str, Enum):
+    # InterruptHoldRun, the default: the run waits for the answer. No turn
+    # of the run starts while it is pending, whatever is sent to the chat
+    # meanwhile is queued behind the run, and the interrupt ends with the
+    # run.
+    RUN = "run"
+    # InterruptHoldNone: the run keeps working beside it, and it stays
+    # open when the run ends, for whoever answers it and whichever run
+    # asks next. For a question that is not the run's person's to answer
+    # (a secret send its owner is asked about), or that nobody watches.
+    NONE = "none"
+
 # InterruptReasonWait is a tool call the agent made to wait: the run is
 # paused until the interrupt's deadline, when the expiry sweep settles it
 # (allow), or until a person ends the wait sooner. Its resource is the
@@ -7321,10 +7363,25 @@ class InterruptReason(str, Enum):
     # owner's logins, on the tool call running there (a remote_exec) when the
     # box first reaches the login's host (INF-1173). Its resource is that call
     # (InterruptResourceToolInvocation), which keeps running: the engine holds
-    # the request until the answer, and asks for it again
-    # (POST /engines/{id}/egress/resolve). Allow gives the login, deny or no
-    # answer in time refuses it for the sandbox. Meta is EgressLoginAskMeta.
+    # the request for a while, and asks for the answer again
+    # (POST /engines/{id}/egress/resolve); past that the request is refused
+    # and the call ends. The question holds its run (InterruptHoldRun): the
+    # next turn waits for the answer and starts with it. Allow gives the
+    # login, deny refuses it for the sandbox. Meta is EgressLoginAskMeta.
     EGRESS_LOGIN = "egress_login"
+    # InterruptReasonRunScope asks the person who started an agent run to let
+    # it use one of their inference.sh scopes its token does not hold
+    # (AgentRunService.GrantScope): the run's tool called this API as the run
+    # (the inference provider) and was refused for a scope its agent version
+    # declares and its starter did not hand on. Its resource is that tool call
+    # (InterruptResourceToolInvocation), which stays in progress while the
+    # question holds its run: it is no approval of the call, and nothing that
+    # answers one answers it. An allow, the starter's alone and taking a
+    # step-up from their browser sign-in (StepUpRunScopeGrant), grants the
+    # scope to that run until it ends and sends the call again; a deny, or
+    # nobody answering, fails the call, and the run does not ask for that
+    # scope again. Meta is RunScopeAskMeta.
+    RUN_SCOPE = "run_scope"
     # InterruptReasonSubagent is a run's reason, never an interrupt's: the run
     # waits on a question one of its sub-agents' runs asked, shown on its chat
     # through an interrupt surface (INF-1291). The run's interrupt meta is
@@ -7518,6 +7575,10 @@ class StepUpAction(str, Enum):
     STEP_UP_TEAM_MEMBER_CHANGE = "team_member_change"
     # StepUpTeamSSOChange: change who can enter a team through SSO.
     STEP_UP_TEAM_SSO_CHANGE = "team_sso_change"
+    # StepUpRunScopeGrant: let an agent run the person started use one of
+    # their scopes it was not started with, until it ends (target:
+    # run|scope).
+    STEP_UP_RUN_SCOPE_GRANT = "run_scope_grant"
 
 class TeamMemberAddOutcome(str, Enum):
     # TeamMemberAddAdded: the team's org owns the account (it manages it,
@@ -7679,6 +7740,10 @@ class CredentialProvider(str, Enum):
     DISCORD = "discord"
     GCP = "gcp"
     REDDIT = "reddit"
+    # CredentialProviderInference is this API itself: nobody connects it
+    # and nothing is stored for it. An agent's call tool that names it
+    # calls the API as the run it is called in (authmethod.RunLogin).
+    INFERENCE = "inference"
 
 class CredentialType(str, Enum):
     O_AUTH = "oauth"
