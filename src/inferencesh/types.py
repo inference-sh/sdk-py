@@ -1400,7 +1400,9 @@ class SubmitBountyRequest(TypedDict, total=False):
     agent: str
     source: str
 
-# SubmitBountyResponse is returned when claiming a bounty.
+# SubmitBountyResponse is returned when claiming a bounty. A claim held for
+# review has submission.status pending and no granted_amount: it pays once
+# staff approve it.
 class SubmitBountyResponse(TypedDict, total=False):
     submission: BountySubmissionDTO
     granted_amount: int
@@ -1431,6 +1433,11 @@ class ChatSettingsRequest(TypedDict, total=False):
     # Infra is where the tasks the agent's app tools run in this chat go:
     # cloud, private or private_first.
     infra: Optional[Infra]
+
+# ChatProjectRequest files a chat in a project (POST /chats/{id}/project).
+# A null or absent ProjectID takes the chat out of its project.
+class ChatProjectRequest(TypedDict, total=False):
+    project_id: Optional[str]
 
 # ChatSettingsDTO is what POST /chats/{id}/settings answers with: the chat's
 # settings after the change, every field the endpoint writes and nothing
@@ -1801,6 +1808,11 @@ class SecretFieldConfig(TypedDict, total=False):
     # verified by the provider and kept on the login's row, its one copy;
     # never saved as a secret. A login field is plain.
     login: bool
+    # LoginOnly: a login field that is the login's alone (a workload
+    # identity pool's id): kept on its row to mint with, given to no run.
+    # A login field without it reaches every run the login serves, under
+    # its key, as configuration.
+    login_only: bool
     # Pattern is the method field's pattern (shared.SecretField.Pattern).
     pattern: str
 
@@ -3031,13 +3043,18 @@ class SandboxFileImportRequest(TypedDict, total=False):
 class SandboxFileExportRequest(TypedDict, total=False):
     path: str
 
-# SandboxFileTransferDTO answers an import or an export: the path on the
-# box, the platform file on the other side (its size is the file's), and,
-# for an export, a short-lived URL that downloads it.
+# SandboxFileTransferDTO answers an import or an export as soon as it is
+# started: the path on the box, the platform file on the other side (its
+# size is the file's), for an export a short-lived URL that downloads it,
+# and the run that moves the bytes. Follow the run at GET /execs/{id}: the
+# transfer is done when it has exited 0; any other end failed, with the
+# reason on its stderr (GET /execs/{id}/output). No run: nothing to move
+# (an empty file's export), done already.
 class SandboxFileTransferDTO(TypedDict, total=False):
     path: str
     file: Optional[FileDTO]
     download_url: str
+    run: Optional[ExecRunDTO]
 
 # SandboxRange is what a sandbox may ask for of one size: the default
 # when unset, and the largest.
@@ -3454,6 +3471,11 @@ class TeamRelationDTO(TypedDict, total=False):
     username: str
     avatar_url: str
     setup_completed: bool
+
+# PinsOrderRequest sets a kind's pins (PUT /pins/{kind}) to IDs, in that
+# order: it reorders, and pins or unpins in bulk.
+class PinsOrderRequest(TypedDict, total=False):
+    ids: List[str]
 
 # TeamInviteDTO is the public representation of an invite
 class TeamInviteDTO(TypedDict, total=False):
@@ -3915,10 +3937,12 @@ class AuthMethodAppKey(TypedDict, total=False):
     token: bool
 
 # AuthMethodLookup is a call made after the token exchange, with the new
-# access token as bearer; its decoded response becomes a document root of
-# its name for the identity, metadata and later lookups ({user.email},
-# {resources.0.id}). userinfo_url is shorthand for the lookup named user.
-# URL, body and headers are templates.
+# access token where Token says; its decoded response becomes a document
+# root of its name for the identity, metadata and later lookups
+# ({user.email}, {resources.0.id}). userinfo_url is shorthand for the
+# lookup named user. URL, body and headers are templates that never read
+# the token: code puts it on the call as Token says, and sends the call
+# only to a host the method's token is sent to.
 class AuthMethodLookup(TypedDict, total=False):
     name: str
     url: str
@@ -3928,6 +3952,8 @@ class AuthMethodLookup(TypedDict, total=False):
     body: str
     content_type: str
     headers: Dict[str, str]
+    # Token is how the call carries the access token. Empty = bearer.
+    token: AuthMethodLookupToken
 
 # AuthMethodBot is the provider's bot user, installed by the sign-in into
 # the workspace the person signs in to (Slack's bot scopes on the same
@@ -4154,6 +4180,14 @@ AuthMethod = TypedDict('AuthMethod', {
     # not the RFC 6749 shape (Slack's nested authed_user). Empty = standard.
     'token_response_hook': 'str',
     'refresh': 'AuthMethodRefresh',
+    # RefreshNarrows says a refresh naming some of a login's scopes answers
+    # a token for those alone (RFC 6749 §6), and the refresh token stays
+    # good when used: a run that needs fewer scopes than its login holds is
+    # handed such a token (authmethod.Narrower). Google. Not Entra, whose
+    # token holds every scope consented for its resource whatever the
+    # refresh names, nor GitHub's or Slack's OAuth, which take no scope on
+    # a refresh.
+    'refresh_narrows': 'bool',
     'revoke': 'Optional[AuthMethodRevoke]',
     # UserInfoURL is fetched with the new access token; the response is the
     # identity document (user.*). UserInfoURLPath instead reads that URL
@@ -5379,6 +5413,10 @@ class BountyProgramDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False)
     # payment_method_required and no claim is recorded, so it can be retried
     # once a card is on file.
     requires_payment_method: bool
+    # RequiresReview holds each claim for staff approval: the claim is
+    # recorded as pending and pays only once approved. Off, every claim
+    # pays at once, including "text" and "none" proof that nothing checks.
+    requires_review: bool
     status: str
     notice_text: str
     notice_cooldown_hours: int
@@ -5394,6 +5432,12 @@ class BountySubmissionDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=Fal
     proof_ref: str
     agent: str
     source: str
+    # Status is granted (paid), pending (held for staff review, not paid
+    # yet) or rejected (reviewed and refused, never paid).
+    status: BountyClaimStatus
+    reviewed_by: str
+    reviewed_at: Optional[str]
+    review_note: str
 
 # ChatMessageDTO for API responses
 class ChatMessageDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -5499,6 +5543,32 @@ class EntitlementRequestDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=F
     decided_by: str
     decided_at: Optional[str]
     note: str
+
+# ExecRunDTO is the API response for one command executed on a host. Output is
+# not here — it is read separately as ExecRunOutput events from LastSeq.
+class ExecRunDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
+    remote_id: str
+    command: str
+    args: List[str]
+    cwd: str
+    # Env names the variables the run was given (NAME, without =value).
+    # Their values are never returned.
+    env: List[str]
+    pty: bool
+    timeout_ms: int
+    status: ExecRunStatus
+    exit_code: Optional[int]
+    error: Optional[str]
+    timed_out: bool
+    started_at: Optional[str]
+    ended_at: Optional[str]
+    duration_ms: Optional[int]
+    requested_by: ExecRequestedBy
+    agent_run_id: Optional[str]
+    last_seq: int
+    # OutputTruncated: the run printed more than its output budget, and the
+    # chunks past it were not kept.
+    output_truncated: bool
 
 # FileDTO for API responses
 class FileDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -6284,6 +6354,11 @@ class ScopeCategory(str, Enum):
     ACCOUNT = "account"
     PLATFORM = "platform"
 
+class BountyClaimStatus(str, Enum):
+    BOUNTY_CLAIM_GRANTED = "granted"
+    BOUNTY_CLAIM_PENDING = "pending"
+    BOUNTY_CLAIM_REJECTED = "rejected"
+
 class AlwaysAllowScope(str, Enum):
     # AlwaysAllowScopeExact: this call exactly (each piece of the command,
     # the file, the domain).
@@ -7035,6 +7110,14 @@ class AuthMethodRevokeStyle(str, Enum):
     AUTH_METHOD_REVOKE_QUERY = "query"
     AUTH_METHOD_REVOKE_FORM = "form"
 
+class AuthMethodLookupToken(str, Enum):
+    BEARER = "bearer"
+    BARE = "bare"
+    O_AUTH = "oauth"
+    # AuthMethodLookupTokenPath is bearer, and the token as the URL's last
+    # path segment (HubSpot's /oauth/v1/access-tokens/<token>).
+    PATH = "path"
+
 class Visibility(str, Enum):
     PRIVATE = "private"
     TEAM = "team"
@@ -7250,6 +7333,21 @@ class WorkerStatus(str, Enum):
 class WorkerKind(str, Enum):
     SLOT = ""
     APP = "app"
+
+class ExecRunStatus(str, Enum):
+    # ExecRunStatusQueued: created and waiting for one of its remote's
+    # running slots (execrun.MaxRunning).
+    QUEUED = "queued"
+    PENDING = "pending"
+    RUNNING = "running"
+    EXITED = "exited"
+    KILLED = "killed"
+    DENIED = "denied"
+
+class ExecRequestedBy(str, Enum):
+    LOOP = "loop"
+    AGENT = "agent"
+    USER = "user"
 
 class FlowRunStatus(IntEnum):
     UNKNOWN = 0
