@@ -26,9 +26,11 @@ class InternalToolsConfig(TypedDict, total=False):
     remote: Optional[bool]
     knowledge: Optional[bool]
     wait: Optional[bool]
-    # Jobs lets the agent start sub-agents as background jobs (the
-    # background argument of its agent tools) and gives it job_list and
-    # job_stop. Opt-in.
+    # Jobs lets the agent start a sub-agent, an app run or a remote_exec
+    # command as a background job (the background argument of its agent
+    # tools, app tools and remote_exec) and gives it job_list, job_output,
+    # job_message and job_stop. Only in a chat a person started in the
+    # app, for its top-level agent. On unless set to false.
     jobs: Optional[bool]
     # Credentials offers credentials_search and credentials_ask: the agent
     # reads which logins the person running it has, finds a provider, and
@@ -838,7 +840,7 @@ class ScopeDefinition(TypedDict, total=False):
     group: ScopeGroup
     # SignInOnly: only the account holder's own sign-in (browser session,
     # CLI login) holds it. No API key, workspace key, OAuth token, bound or
-    # grant session can be granted it or pass a check for it.
+    # grant session holds it (an own app's attested token: the account ones).
     sign_in_only: bool
     # NotForApps: an app's OAuth token, a bound session or a grant never
     # holds it, whatever it was granted; the person's sign-in and API keys
@@ -887,7 +889,7 @@ class ScopesResponse(TypedDict, total=False):
     # AccountScopes are the account holder's own scopes (approvals,
     # profile and sessions, keys, billing writes) a sign-in may be approved
     # for: the device approval page offers them as their own section. No
-    # key or app is ever granted one.
+    # key is granted one, nor any app but the platform's own (attested).
     account_scopes: List[ScopeDefinition]
     # AccountGroups are the groups AccountScopes fall in, so the page labels
     # them the way it labels Groups.
@@ -1088,6 +1090,14 @@ class AppSandbox(TypedDict, total=False):
     # profile allows clone, unshare, setns and chroot; it gains no
     # capability on the host.
     user_namespaces: bool
+    # RunsUserCode declares that the app runs code its caller supplies
+    # (python-executor, shell). Such code could change what the app's
+    # shared dirs hold for the next caller, so each user gets an isolated
+    # world of its own (TaskDispatchPayload.IsolationKey). Declared on the
+    # app's current version, it isolates every version of the app, older
+    # pinned ones included. It tightens the sandbox: it is not an
+    # exception (SandboxExceptions) and no review gates it.
+    runs_user_code: bool
 
 # DeployWarning is something a deploy accepted but the author should fix:
 # the app works, but asks for more than it needs or says less than clients
@@ -1496,6 +1506,8 @@ class ChatAgentDTO(TypedDict, total=False):
     agent: Optional[AgentDTO]
     agent_version_id: str
     agent_version: Optional[AgentVersionDTO]
+    # AgentDraftID is the chat's own draft of its agent (ChatDTO.AgentDraftID).
+    agent_draft_id: str
 
 # ChatLastMessageDTO is a chat's latest message as a chat list shows it:
 # who wrote it (user or assistant), the start of its text on one line, and
@@ -3657,6 +3669,31 @@ class VariableListResponse(TypedDict, total=False):
     next_cursor: str
     has_next: bool
     items_per_page: int
+
+# WebHandoffRequest asks for a web handoff code (POST /auth/web-handoff):
+# an app signed in with OAuth (maku) gives its browser panel a web session
+# from its access token.
+class WebHandoffRequest(TypedDict, total=False):
+    # RedirectTo is where the panel lands once signed in: a path on the
+    # app, or a URL on it. Empty or refused: the app's home.
+    redirect_to: str
+
+# WebHandoffResponse is a handoff code and the app URL that redeems it.
+# Open URL as it is in the panel: it carries the code in its fragment. The
+# code is single use and lapses at ExpiresAt (a minute).
+class WebHandoffResponse(TypedDict, total=False):
+    code: str
+    url: str
+    expires_at: str
+
+# WebHandoffRedeemRequest redeems a handoff code (POST
+# /auth/web-handoff/redeem, from the app's /auth/handoff page).
+class WebHandoffRedeemRequest(TypedDict, total=False):
+    code: str
+
+# WebHandoffRedeemResponse is where the signed-in panel goes next.
+class WebHandoffRedeemResponse(TypedDict, total=False):
+    redirect_to: str
 
 # A2UIComponent is the universal component representation.
 # Children are string IDs (flat adjacency list), not nested objects.
@@ -5899,6 +5936,10 @@ class SandboxDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # agent version declares, cut to what the run's starter holds. Absent
     # or empty: nothing beyond the remote.
     api_scopes: List[Scope]
+    # ImageManifest is what its box's image says it is (OS, user, sudo,
+    # tools and versions, what it leaves out), as the engine read it from
+    # the image; absent until a box of it has run on an engine that sends it.
+    image_manifest: Any
 
 # SecretDTO for API responses - VALUE IS NEVER EXPOSED
 class SecretDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
@@ -5986,6 +6027,14 @@ class TaskDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     egress: Optional[TaskEgress]
     session_id: Optional[str]
     session_timeout: Optional[int]
+    # AffinityOwner is AffinityKey.Owner, set only on a dispatch.
+    affinity_owner: str
+    # IsolationKey is TaskDispatchPayload.IsolationKey, set only on a
+    # dispatch.
+    isolation_key: str
+    # WorkerImage is TaskDispatchPayload.WorkerImage, set only on a
+    # dispatch.
+    worker_image: str
 
 class TelemetryReportDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     ip: str
@@ -6062,6 +6111,10 @@ class ChatDTO(BaseModelDTO, PermissionModelDTO, ProjectModelDTO, TypedDict, tota
     agent: Optional[AgentDTO]
     agent_version_id: Optional[str]
     agent_version: Optional[AgentVersionDTO]
+    # AgentDraftID is the chat's own draft of its agent, when its config
+    # was edited in the chat (PUT /chats/{id}/agent/config). The chat runs
+    # on the draft while AgentVersionID is the same id.
+    agent_draft_id: Optional[str]
     name: str
     description: str
     # ChatMessages is left out when the messages were not loaded. The chat
@@ -6551,6 +6604,14 @@ class EngineCapability(str, Enum):
     # (remote_exec Env, GET /sandboxes/{id}/env): any other engine makes
     # its own, which the API does not know.
     EGRESS_PLACEHOLDERS = "egress_placeholders"
+    # EngineCapabilityIsolationKey: the engine gives a task dispatched with
+    # an isolation key (TaskDispatchPayload.IsolationKey) writable app dirs
+    # and caches of that key's own, and the app's code and installed
+    # packages read-only, so code the caller supplies cannot change what
+    # another key's runs load. A task of a version that runs its caller's
+    # code (AppSandbox.RunsUserCode) requires it (Task.Requires): any
+    # other engine would give it the app's shared dirs.
+    ISOLATION_KEY = "isolation_key"
 
 # MaxOvercommit and MaxCPUSlots bound what EngineCapacityPolicy may say.
 class EngineCapacityLimit(IntEnum):
@@ -7398,6 +7459,7 @@ class ResourceType(str, Enum):
     KNOWLEDGE = "knowledge"
     APP = "app"
     AGENT = "agent"
+    ARTIFACT = "artifact"
 
 class GraphEdgeType(str, Enum):
     DEPENDENCY = "dependency"
@@ -7411,6 +7473,7 @@ class GraphEdgeType(str, Enum):
     SUPERSEDES = "supersedes"
     INPUT = "input"
     OUTPUT = "output"
+    RUNS_ON = "runs_on"
 
 # InterruptResourceTurn is an interrupt that holds a run's next turn before
 # its model call, with nothing in flight; its ResourceID is the run's. An
