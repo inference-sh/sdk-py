@@ -1498,6 +1498,26 @@ class ChatStrictnessDTO(TypedDict, total=False):
     # Effective is the level the chat runs at.
     effective: ChatStrictness
 
+# ChatAgentConfigImpact is what changing a chat's agent config to a given
+# one would cost the chat (POST /chats/{id}/agent/config/impact), worked out
+# from the request its next model call would send.
+class ChatAgentConfigImpact(TypedDict, total=False):
+    # ModelChanged: the new config runs another model (app).
+    model_changed: bool
+    # CacheWarm: the chat's last reply was written moments ago, within the
+    # prompt cache's lifetime, on the config it runs on now.
+    cache_warm: bool
+    # CacheLost: the cache is warm and the new config sends another prefix
+    # (model, system prompt or tools), so the next reply reads the whole
+    # conversation again at the uncached price.
+    cache_lost: bool
+    # ThinkingLost: earlier replies carry saved thinking from a model the
+    # new config does not run, which is not sent to it.
+    thinking_lost: bool
+    # CompactionNeeded: the conversation is past the new model's compaction
+    # point, so its next turn starts by summarizing.
+    compaction_needed: bool
+
 # ChatAgentDTO is what POST /chats/{id}/agent answers with: the agent the
 # chat now runs on. A client merges it into the chat it holds.
 class ChatAgentDTO(TypedDict, total=False):
@@ -2178,6 +2198,17 @@ class VisibilityNotAllowedMeta(TypedDict, total=False):
 class ScopeRefusedMeta(TypedDict, total=False):
     required_scope: Scope
 
+# MCPInsufficientScopeMeta is the meta of an mcp_insufficient_scope error:
+# the server, the login provider to add scopes on, the scopes the server's
+# challenge asked for and its own explanation. Adding scopes re-authorizes
+# what the login holds along with these, so nothing held is lost.
+class MCPInsufficientScopeMeta(TypedDict, total=False):
+    server: str
+    provider: str
+    identifier: str
+    scopes: List[str]
+    description: str
+
 # PaymentMethodRequiredMeta is the meta of a payment_method_required error.
 # BountyID is set when a bounty claim was refused.
 class PaymentMethodRequiredMeta(TypedDict, total=False):
@@ -2803,6 +2834,10 @@ class KnowledgeCreateRequest(TypedDict, total=False):
     lifecycle: KnowledgeLifecycle
     # Version content (inline — creates first version)
     version: Optional[KnowledgeVersionInput]
+    # CreateOnly refuses a name already taken in the namespace: the request
+    # answers 409 name_conflict and the existing entry is left as it is.
+    # Without it, a taken name gets a new version of that entry.
+    create_only: bool
 
 # KnowledgeVersionInput is the input shape for creating/updating a knowledge version.
 class KnowledgeVersionInput(TypedDict, total=False):
@@ -2941,6 +2976,8 @@ SetupAction = TypedDict('SetupAction', {
     # ProviderWebsite is where the logo of a provider the platform does not
     # list comes from; sent back when the keys are saved.
     'provider_website': 'str',
+    # Resource is the plan feature an upgrade_plan action unlocks.
+    'resource': 'EntitlementResource',
     # Instructions tell a person how to get what the provider
     # asks for (markdown, links allowed).
     'instructions': 'str',
@@ -2988,6 +3025,10 @@ class StopSandboxRequest(TypedDict, total=False):
     # running end, or after a grace of 2 minutes with them still running
     # (status_reason says which it waits for).
     force: bool
+    # KeepDisk, when set, changes the sandbox's keep_disk as PATCH does,
+    # before the stop: true keeps the disk across this stop and later
+    # ones, false drops it (also when the sandbox is stopped already).
+    keep_disk: Optional[bool]
 
 # CreateSandboxRequest is POST /sandboxes. Sizes left at zero take the
 # defaults.
@@ -3020,6 +3061,11 @@ class CreateSandboxRequest(TypedDict, total=False):
     # (INF-1251). Sizes left at zero take the snapshot's; the disk is never
     # smaller than the snapshot's.
     from_snapshot_id: str
+    # KeepDisk keeps the disk across a stop: the engine keeps it for 7
+    # days after the stop, and the next start goes back to it. Unset
+    # (false): a stop drops the disk, and the next start begins on a new
+    # one from the image, with the same id and remote.
+    keep_disk: bool
     # APIScopes is the inference.sh access the box gets beyond running
     # its remote: reads, apps:execute, files:write and apps:write, cut to
     # what the caller can hand on. Empty: the remote's alone. A sandbox an
@@ -3033,6 +3079,9 @@ class UpdateSandboxRequest(TypedDict, total=False):
     # IdleTimeoutSeconds is as in CreateSandboxRequest. Changing it counts
     # as activity.
     idle_timeout_seconds: Optional[int]
+    # KeepDisk is as in CreateSandboxRequest. Set false on a stopped
+    # sandbox, the disk its engine keeps is dropped.
+    keep_disk: Optional[bool]
 
 # SandboxFileEntry is one entry of a directory on a running sandbox (GET
 # /sandboxes/{id}/files?path=): its name in the directory, kind, size in
@@ -3128,6 +3177,8 @@ class ForkSandboxRequest(TypedDict, total=False):
     # IdleTimeoutSeconds is as in CreateSandboxRequest; unset takes the
     # source's.
     idle_timeout_seconds: Optional[int]
+    # KeepDisk is as in CreateSandboxRequest; unset takes the source's.
+    keep_disk: Optional[bool]
     # KeepSnapshot keeps the fork's snapshot as one of the workspace's
     # (listed, deleted by hand). Unset, it is deleted once every fork has
     # started or failed.
@@ -5924,6 +5975,9 @@ class SandboxDTO(BaseModelDTO, PermissionModelDTO, TypedDict, total=False):
     # drop it sooner when its host runs short of disk.
     disk_kept: bool
     disk_kept_until: Optional[str]
+    # KeepDisk: a stop keeps the disk (DiskKept). False: a stop drops it,
+    # and the next start begins on a new disk from the image.
+    keep_disk: bool
     # IdleTimeoutSeconds stops the running box this long after
     # LastActivityAt; 0 never does.
     idle_timeout_seconds: int
@@ -6713,6 +6767,11 @@ class ErrorCode(str, Enum):
     # Clients stop viewing as the team on it.
     IMPERSONATION_REASON_REQUIRED = "impersonation_reason_required"
     MCP_AUTH_EXPIRED = "mcp_auth_expired"
+    # ErrorCodeMCPInsufficientScope (403): a connected MCP server refused
+    # its login for want of a scope (RFC 6750 insufficient_scope). The
+    # meta (MCPInsufficientScopeMeta) names the scopes it asked for; adding
+    # them to the login (POST /credentials/{provider}/scopes) mends it.
+    MCP_INSUFFICIENT_SCOPE = "mcp_insufficient_scope"
     # Admin elevation ("belt admin elevate"). AdminSessionRequired (403): a
     # platform admin's credential that carries no admin power reached an
     # admin route; a CLI login gets it by elevating. CLISessionRequired
@@ -6919,6 +6978,10 @@ class SetupActionType(str, Enum):
     # login to the sandbox (POST /sandboxes/{id}/grants/requests; belt
     # sandbox credentials request <provider>).
     SETUP_ACTION_REQUEST_GRANT = "request_grant"
+    # SetupActionUpgradePlan: the requirement is met on a higher plan
+    # (Resource names the plan feature, e.g. feature:byok). The web app
+    # opens its upgrade dialog for Resource.
+    SETUP_ACTION_UPGRADE_PLAN = "upgrade_plan"
 
 class SandboxStatus(str, Enum):
     PENDING = "pending"
