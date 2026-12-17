@@ -1149,6 +1149,17 @@ async def test_handle_stop_force_and_exit_is_a_plain_stop(wire, mode):
     ]
 
 
+async def test_handle_stop_passes_keep_disk_through(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await call(sb.stop(keep_disk=False))
+    wire.ok({"id": "sb1", "status": "stopping"})
+    await call(sb.stop(force=True, keep_disk=True))
+    assert [(c["url"], c["body"]) for c in wire.calls[-2:]] == [
+        (f"{BASE}/sandboxes/sb1/stop", {"keep_disk": False}),
+        (f"{BASE}/sandboxes/sb1/stop", {"force": True, "keep_disk": True}),
+    ]
+
 async def enter_exit(sb: Any, body=None):
     if isinstance(sb, Sandbox):
         with sb:
