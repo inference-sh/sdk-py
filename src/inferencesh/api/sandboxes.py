@@ -22,6 +22,7 @@ from ..models.response import Response
 from ..types import (
     AddSandboxGrantsRequest,
     CreateSandboxRequest,
+    UpdateSandboxRequest,
     CursorListRequest,
     SandboxCredential,
     SandboxDTO,
@@ -37,9 +38,15 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
-def _stop_body(force: bool) -> Optional[Dict[str, Any]]:
-    """The stop body: none for a plain (draining) stop, {"force": true} to stop at once."""
-    return {"force": True} if force else None
+def _stop_body(force: bool, keep_disk: Optional[bool]) -> Optional[Dict[str, Any]]:
+    """The stop body: none for a plain (draining) stop; "force" to stop at
+    once, "keep_disk" when given to set whether this and later stops keep the disk."""
+    body: Dict[str, Any] = {}
+    if force:
+        body["force"] = True
+    if keep_disk is not None:
+        body["keep_disk"] = keep_disk
+    return body or None
 
 
 # TODO(models): use the generated types once the models release carries them
@@ -373,18 +380,26 @@ class SandboxesAPI:
         """Create a sandbox. Sizes left out take the defaults; it starts on its own."""
         return self._client._request("post", "/sandboxes", data=data)  # type: ignore[arg-type]
 
+    def update(self, sandbox_id: str, data: UpdateSandboxRequest) -> Response:
+        """Change a sandbox's settings (PATCH): the fields given change, the rest
+        stay. ``keep_disk=False`` on a stopped sandbox drops the disk it keeps."""
+        return self._client._request("patch", f"/sandboxes/{sandbox_id}", data=data)  # type: ignore[arg-type]
+
     def start(self, sandbox_id: str) -> Response:
-        """Start a stopped sandbox. Its disk is new; its remote is the same."""
+        """Start a stopped sandbox. It boots on its kept disk if it has one, else
+        a new one from the image; its remote is the same."""
         return self._client._request("post", f"/sandboxes/{sandbox_id}/start")
 
-    def stop(self, sandbox_id: str, force: bool = False) -> Response:
+    def stop(self, sandbox_id: str, force: bool = False, keep_disk: Optional[bool] = None) -> Response:
         """Stop a sandbox. The record and its remote stay.
 
         A plain stop lets running commands finish, for up to 2 minutes, and
         refuses new ones meanwhile. ``force=True`` stops it at once, ending them.
+        ``keep_disk`` sets whether this and later stops keep the disk (left out,
+        the sandbox's setting holds).
         """
         self._remote_ids.pop(sandbox_id, None)
-        return self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force))
+        return self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force, keep_disk))
 
     def delete(self, sandbox_id: str) -> Response:
         """Stop a sandbox, then remove the record and its remote."""
@@ -689,14 +704,18 @@ class AsyncSandboxesAPI:
         """See SandboxesAPI.create."""
         return await self._client._request("post", "/sandboxes", data=data)  # type: ignore
 
+    async def update(self, sandbox_id: str, data: UpdateSandboxRequest) -> Response:
+        """See SandboxesAPI.update."""
+        return await self._client._request("patch", f"/sandboxes/{sandbox_id}", data=data)  # type: ignore[arg-type]
+
     async def start(self, sandbox_id: str) -> Response:
         """See SandboxesAPI.start."""
         return await self._client._request("post", f"/sandboxes/{sandbox_id}/start")
 
-    async def stop(self, sandbox_id: str, force: bool = False) -> Response:
+    async def stop(self, sandbox_id: str, force: bool = False, keep_disk: Optional[bool] = None) -> Response:
         """See SandboxesAPI.stop."""
         self._remote_ids.pop(sandbox_id, None)
-        return await self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force))
+        return await self._client._request("post", f"/sandboxes/{sandbox_id}/stop", data=_stop_body(force, keep_disk))
 
     async def delete(self, sandbox_id: str) -> Response:
         """See SandboxesAPI.delete."""
