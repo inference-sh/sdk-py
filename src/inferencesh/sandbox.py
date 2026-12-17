@@ -711,13 +711,14 @@ class Sandbox(_SandboxBase):
             self.ready(timeout)
         return self
 
-    def stop(self, force: bool = False) -> "Sandbox":
+    def stop(self, force: bool = False, keep_disk: Optional[bool] = None) -> "Sandbox":
         """Stop the sandbox. The record stays; ``start()`` runs it again.
 
         Running commands finish first, for up to 2 minutes; ``force=True``
-        stops it at once, ending them.
+        stops it at once, ending them. ``keep_disk`` sets whether this and later
+        stops keep the disk (left out, the sandbox's setting holds).
         """
-        self._dto = _call(f"stopping sandbox {self.id}", lambda: self._api.stop(self.id, force=force).data)
+        self._dto = _call(f"stopping sandbox {self.id}", lambda: self._api.stop(self.id, force=force, keep_disk=keep_disk).data)
         return self
 
     def delete(self) -> None:
@@ -1024,8 +1025,8 @@ class AsyncSandbox(_SandboxBase):
             await self.ready(timeout)
         return self
 
-    async def stop(self, force: bool = False) -> "AsyncSandbox":
-        res = await _acall(f"stopping sandbox {self.id}", self._api.stop(self.id, force=force))
+    async def stop(self, force: bool = False, keep_disk: Optional[bool] = None) -> "AsyncSandbox":
+        res = await _acall(f"stopping sandbox {self.id}", self._api.stop(self.id, force=force, keep_disk=keep_disk))
         self._dto = res.data
         return self
 

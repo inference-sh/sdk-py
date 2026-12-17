@@ -269,6 +269,23 @@ async def test_stop_sends_force_only_when_asked(wire, mode):
     ]
 
 
+async def test_stop_sends_keep_disk_when_given(wire, mode):
+    wire.json({"id": "sb-1", "desired_state": "stopped"})
+    await call(api(mode).stop("sb-1", keep_disk=False))
+    wire.json({"id": "sb-1", "desired_state": "stopped"})
+    await call(api(mode).stop("sb-1", force=True, keep_disk=True))
+    assert wire.calls == [
+        {"method": "POST", "url": f"{BASE}/sandboxes/sb-1/stop", "body": {"keep_disk": False}},
+        {"method": "POST", "url": f"{BASE}/sandboxes/sb-1/stop", "body": {"force": True, "keep_disk": True}},
+    ]
+
+
+async def test_update_patches(wire, mode):
+    wire.json({"id": "sb-1", "keep_disk": True})
+    await call(api(mode).update("sb-1", {"keep_disk": True}))
+    assert wire.calls == [{"method": "PATCH", "url": f"{BASE}/sandboxes/sb-1", "body": {"keep_disk": True}}]
+
+
 async def test_delete(wire, mode):
     wire.status(204)
     await call(api(mode).delete("sb-1"))
