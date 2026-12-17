@@ -570,10 +570,23 @@ class DeviceAuthPollResponse(TypedDict, total=False):
     # CLI login that asked now carries admin power until then. No
     # credential comes with it.
     admin_until: Optional[str]
+    # GrantedScopes is set when a scope grant (POST /device/auth/grant) was
+    # approved: the scopes the CLI login that asked now holds besides what
+    # it held. No credential comes with it.
+    granted_scopes: List[Scope]
     # Interval is the polling interval in seconds the device is now held
     # to, set with status slow_down (RFC 8628 3.5: each one raises it by
     # five seconds).
     interval: int
+
+# DeviceAuthDenyRequest is the body of POST /device/auth/deny: the person
+# refuses a scope grant code (kind scope_grant) of their own CLI login.
+class DeviceAuthDenyRequest(TypedDict, total=False):
+    code: str
+
+# DeviceAuthDenyResponse is POST /device/auth/deny.
+class DeviceAuthDenyResponse(TypedDict, total=False):
+    denied: bool
 
 # AdminElevateRequest is the body of POST /device/auth/elevate: a platform
 # admin's CLI login asking to carry admin power for TTLSeconds (default one
@@ -591,6 +604,30 @@ class AdminElevateResponse(TypedDict, total=False):
     expires_in: int
     interval: int
     ttl_seconds: int
+
+# ScopeGrantRequest is the body of POST /device/auth/grant: the caller's
+# CLI login asks its owner to add Scopes to it.
+class ScopeGrantRequest(TypedDict, total=False):
+    scopes: List[Scope]
+
+# ScopeGrantResponse is a pending scope grant: the owner approves UserCode
+# at ApproveURL in their browser and the CLI polls PollURL, whose answer
+# says approved (with granted_scopes) and carries no credential.
+# RequestedScopes is what was asked for less what the login already holds.
+class ScopeGrantResponse(TypedDict, total=False):
+    user_code: str
+    device_code: str
+    poll_url: str
+    approve_url: str
+    expires_in: int
+    interval: int
+    requested_scopes: List[Scope]
+
+# ApiKeyScopeGrantRequest is the body of POST /apikeys/{id}/scopes: the
+# scopes to add to the key. Scopes it already holds are left as they are;
+# nothing is ever taken away.
+class ApiKeyScopeGrantRequest(TypedDict, total=False):
+    add: List[Scope]
 
 # AdminElevationStatus is GET /device/auth/elevate: whether the calling
 # session carries an admin elevation, and until when.
@@ -2197,6 +2234,11 @@ class VisibilityNotAllowedMeta(TypedDict, total=False):
 # credential does not hold. The detail says what would hold it.
 class ScopeRefusedMeta(TypedDict, total=False):
     required_scope: Scope
+    # APIKeyID is the id of the API key the request was made with, when it
+    # was one and the scope is one a key may hold (insufficient_scope): its
+    # holder adds the scope at /settings/keys/<id>?grant=<scope>. Never set
+    # for another credential.
+    api_key_id: str
 
 # MCPInsufficientScopeMeta is the meta of an mcp_insufficient_scope error:
 # the server, the login provider to add scopes on, the scopes the server's
@@ -2891,6 +2933,11 @@ class OAuthAuthorizeInfoResponse(TypedDict, total=False):
     step_up_required: bool
     step_up_action: StepUpAction
     step_up_target: str
+    # AlreadyGranted is the part of Scopes the caller already granted this
+    # client, for this team, with a grant that is still live: the consent
+    # page shows those as already granted and the rest as new. Empty for a
+    # client with no live grant.
+    already_granted: List[Scope]
 
 # OAuthApproveRequest is the request body for POST /oauth/authorize/approve.
 class OAuthApproveRequest(TypedDict, total=False):
@@ -6847,6 +6894,10 @@ class ErrorCode(str, Enum):
     # that owes nothing beyond its open invoices (GET /admin/invoices/preview
     # shows the due amount).
     NOTHING_TO_INVOICE = "nothing_to_invoice"
+    # ErrorCodeNothingToGrant (400): a scope grant (POST /device/auth/grant,
+    # POST /apikeys/{id}/scopes) asked only for scopes the credential
+    # already holds.
+    NOTHING_TO_GRANT = "nothing_to_grant"
     # Authorization codes (device sign-in, admin elevation) (400): the code
     # is unknown, already approved or denied, or past its expiry.
     INVALID_CODE = "invalid_code"
@@ -7803,6 +7854,12 @@ class StepUpAction(str, Enum):
     # their scopes it was not started with, until it ends (target:
     # run|scope).
     STEP_UP_RUN_SCOPE_GRANT = "run_scope_grant"
+    # StepUpScopeGrantApprove: approve a scope grant of one of the
+    # person's CLI logins, adding scopes to it (target: code|scopes).
+    STEP_UP_SCOPE_GRANT_APPROVE = "scope_grant_approve"
+    # StepUpAPIKeyScopeGrant: add scopes to an API key (target:
+    # key|scopes).
+    STEP_UP_API_KEY_SCOPE_GRANT = "apikey_scope_grant"
 
 class TeamMemberAddOutcome(str, Enum):
     # TeamMemberAddAdded: the team's org owns the account (it manages it,
