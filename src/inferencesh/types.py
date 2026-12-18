@@ -4462,6 +4462,8 @@ class ChatBackgroundEvent(TypedDict, total=False):
     # started here (models.AgentJob), not work a harness left running;
     # TaskID then carries the same id.
     agent_job_id: str
+    # AgentJobKind is what the job wrapped, set with AgentJobID.
+    agent_job_kind: AgentJobKind
 
 # ChatRunEvent is how a run ended, on a run_ended event.
 class ChatRunEvent(TypedDict, total=False):
@@ -7194,9 +7196,23 @@ class AgentJobKind(str, Enum):
 class AgentJobStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
+    # AgentJobStatusPartial: the sub-agent reported back that it did part
+    # of what it was asked (finish with status partial).
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
+
+# BackgroundPartial is background work that ended having done part of what
+# it was asked: a sub-agent job that reported partial success. The protocol's
+# statuses (BackgroundCompleted and the rest) have no such end; only a job's
+# background event carries it.
+class BackgroundStatus(str, Enum):
+    BACKGROUND_PARTIAL = "partial"
+    BACKGROUND_COMPLETED = "completed"
+    BACKGROUND_FAILED = "failed"
+    BACKGROUND_CANCELLED = "cancelled"
+    BACKGROUND_TIMED_OUT = "timed_out"
 
 class DeadRunReason(str, Enum):
     # DeadRunReasonModelStoppedEarly: the agent owes its output through
@@ -8439,12 +8455,6 @@ class BackgroundKind(str, Enum):
     # BackgroundMonitor watches something (a command's output, a file) and
     # reports what it sees until it is stopped or times out.
     BACKGROUND_MONITOR = "monitor"
-
-class BackgroundStatus(str, Enum):
-    BACKGROUND_COMPLETED = "completed"
-    BACKGROUND_FAILED = "failed"
-    BACKGROUND_CANCELLED = "cancelled"
-    BACKGROUND_TIMED_OUT = "timed_out"
 
 class InterruptStatus(str, Enum):
     PENDING = "pending"
