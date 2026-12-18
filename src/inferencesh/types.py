@@ -307,6 +307,37 @@ class CoreAppConfigInput(TypedDict, total=False):
     setup: Optional[Any]
     input: Optional[Any]
 
+# AgentJobDTO is a background job of a chat as the app shows it: work the
+# chat's agent started and no longer waits on (GET /chats/{id}/agent-jobs,
+# POST /agent-jobs/{id}/stop). It carries no result: that reaches the chat
+# as a message when the job ends.
+class AgentJobDTO(TypedDict, total=False):
+    id: str
+    # ShortID is the id the agent knows the job by: what its tool calls
+    # return and take as agent_job_id.
+    short_id: str
+    # ChatID is the chat that started the job and receives its result.
+    chat_id: str
+    kind: AgentJobKind
+    status: AgentJobStatus
+    # Description is what the job is doing, on one line.
+    description: str
+    # ResourceID is what the job wraps, by ResourceType: an agent job's
+    # sub-chat ("chat"), an app job's task ("task"), an exec job's exec
+    # run ("exec_run").
+    resource_id: str
+    resource_type: str
+    # ToolInvocationID is the tool call that started the job.
+    tool_invocation_id: str
+    started_at: str
+    ended_at: Optional[str]
+
+# AgentJobsResponse is GET /chats/{id}/agent-jobs: the chat's background
+# jobs, the running ones first and the newest first within each, the first
+# fifty.
+class AgentJobsResponse(TypedDict, total=False):
+    jobs: List[AgentJobDTO]
+
 # AgentRequirementSource is one thing in the agent that asks for the
 # requirement.
 class AgentRequirementSource(TypedDict, total=False):
@@ -2938,6 +2969,18 @@ class OAuthAuthorizeInfoResponse(TypedDict, total=False):
     # page shows those as already granted and the rest as new. Empty for a
     # client with no live grant.
     already_granted: List[Scope]
+    # AllWorkspaces: the client is one of the platform's own apps whose
+    # token may act in every workspace the person belongs to, picked per
+    # request (X-Team-ID). The workspace picked on the consent page is the
+    # one it starts in. The consent page says so.
+    all_workspaces: bool
+    # AppAttested: this browser holds an authorize request for this client,
+    # redirect_uri, code_challenge and scope (all four query parameters)
+    # that the app proved with App Attest at GET /oauth/authorize. The
+    # consent page approves it without asking: its form posts the request
+    # as it came (the scope query parameter, the workspace it named) and
+    # the approval takes no step-up. Absent for any other request.
+    app_attested: bool
 
 # OAuthApproveRequest is the request body for POST /oauth/authorize/approve.
 class OAuthApproveRequest(TypedDict, total=False):
@@ -6813,6 +6856,12 @@ class ErrorCode(str, Enum):
     # team they are not a member of without a live impersonation grant.
     # Clients stop viewing as the team on it.
     IMPERSONATION_REASON_REQUIRED = "impersonation_reason_required"
+    # ErrorCodeWorkspaceNotMember (403): an app's token that may act in any
+    # of its person's workspaces (X-Team-ID) named one they may not act as:
+    # not a member, removed, or the workspace archived or suspended. The
+    # token itself stands; a client goes back to a workspace it lists (GET
+    # /teams), or sends no X-Team-ID for the one it signed in to.
+    WORKSPACE_NOT_MEMBER = "workspace_not_member"
     MCP_AUTH_EXPIRED = "mcp_auth_expired"
     # ErrorCodeMCPInsufficientScope (403): a connected MCP server refused
     # its login for want of a scope (RFC 6750 insufficient_scope). The
@@ -7132,6 +7181,22 @@ class A2UIComponentType(str, Enum):
     # sandboxed HTML document the host feeds the tool's input and result over
     # postMessage, and whose tools/call requests it proxies to the server.
     A2UI_MCP_APP = "McpApp"
+
+class AgentJobKind(str, Enum):
+    # AgentJobKindAgent is a sub-agent: the job's resource is its sub-chat.
+    AGENT = "agent"
+    # AgentJobKindApp is an app run: the job's resource is its task.
+    APP = "app"
+    # AgentJobKindExec is a command on a remote: the job's resource is its
+    # exec run.
+    EXEC = "exec"
+
+class AgentJobStatus(str, Enum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
 
 class DeadRunReason(str, Enum):
     # DeadRunReasonModelStoppedEarly: the agent owes its output through
