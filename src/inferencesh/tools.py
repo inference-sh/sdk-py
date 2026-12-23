@@ -506,6 +506,15 @@ class InternalToolsBuilder:
         self._config["jobs"] = enabled
         return self
 
+    def view(self, enabled: bool = True) -> "InternalToolsBuilder":
+        """Set view_files, on by default; view(False) turns it off.
+
+        The agent looks at images, PDFs and text files it has the URL of.
+        Offered only when its model takes images or files.
+        """
+        self._config["view"] = enabled
+        return self
+
     def all(self) -> "InternalToolsBuilder":
         """Enable all internal tools."""
         self._config["plan"] = True
