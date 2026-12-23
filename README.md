@@ -716,6 +716,7 @@ with Sandbox.create(name="build", vcpus=2, memory_mib=4096) as sb:  # waits unti
 - `Sandbox.get("build")` finds one by id, remote id or name; `Sandbox.list()` returns all of yours.
 - `sb.stop()`, `sb.start()`, `sb.delete()`, `sb.refresh()`; `sb.id`, `sb.name`, `sb.status`, `sb.info`.
 - `sb.stop()` lets running commands finish, for up to 2 minutes, and refuses new ones meanwhile; `sb.stop(force=True)` stops at once, ending them. Leaving the `with` block is a plain stop. `client.sandboxes.stop(id, force=True)` is the same call.
+- `Sandbox.create(desktop=True)` boots the desktop image (Xfce, Chromium, noVNC on port 6080). `Sandbox.create(gpu=1)` gives it one whole nvidia GPU; `gpu={"count": 1, "vram": 24 << 30, "type": "any"}` asks as an app does (vram in bytes, 0 any; type `nvidia` or `any`). A GPU sandbox boots the GPU image (the desktop with the NVIDIA userspace and Blender), desktop asked or not, and cannot pause: idle past its timeout it is stopped.
 - `Sandbox.create(keep=True)` is not stopped when the `with` block exits. Without `with`, call `sb.stop()` yourself.
 - Failures raise `SandboxError` (`status_code` when the API refused); `CommandError` carries the `Result`.
 - With an explicit client, pass `client=`: `Sandbox.create(name="build", client=client)`, `Sandbox.get("build", client=client)`.
