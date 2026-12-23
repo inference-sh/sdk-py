@@ -1,0 +1,35 @@
+# The `maku` distribution on PyPI: the inferencesh SDK under the Maku name.
+# It holds no SDK code. It pins inferencesh at the same version and its `maku`
+# module re-exports `inferencesh`, so `import maku` and `import inferencesh`
+# give the same objects.
+#
+# 0.0.0 is a placeholder: the publish workflow sets every 0.0.0 below to the
+# version in the root pyproject.toml before building. Nothing else bumps it.
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maku"
+version = "0.0.0"
+description = "Maku Python SDK (the inferencesh package under the Maku name)"
+authors = [
+    {name = "Inference Shell Inc.", email = "hello@inference.sh"},
+]
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = ["inferencesh==0.0.0"]
+
+[project.optional-dependencies]
+upstream = ["inferencesh[upstream]==0.0.0"]
+images = ["inferencesh[images]==0.0.0"]
+async = ["inferencesh[async]==0.0.0"]
+
+[project.urls]
+"Homepage" = "https://github.com/inference-sh/sdk-py"
+"Bug Tracker" = "https://github.com/inference-sh/sdk-py/issues"

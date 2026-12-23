@@ -31,3 +31,42 @@ jobs:
       run: python -m build --no-isolation
     - name: Publish package
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      with:
+        # A re-run skips files an earlier attempt already uploaded.
+        skip-existing: true
+
+    # The same release under the Maku name: maku-alias/ is the `maku`
+    # distribution, a `maku` module that re-exports `inferencesh`, pinned to
+    # this exact version. It publishes once the `maku` project exists on PyPI,
+    # or once the repository variable MAKU_PYPI is "enabled" (set it after
+    # adding this workflow as the pending trusted publisher of `maku`, so the
+    # first upload creates the project). Until then it skips with a notice.
+    - name: Check the maku project on PyPI
+      id: maku
+      env:
+        MAKU_PYPI: ${{ vars.MAKU_PYPI }}
+      run: |
+        status=$(curl -s -o /dev/null -w '%{http_code}' https://pypi.org/pypi/maku/json)
+        if [ "$status" = 200 ] || [ "$MAKU_PYPI" = enabled ]; then
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+        elif [ "$status" = 404 ]; then
+          echo "::notice::maku is not on PyPI yet and MAKU_PYPI is not enabled; skipping the Maku publish. Add inference-sh/sdk-py publish.yml as the pending trusted publisher of maku on PyPI, then set the repository variable MAKU_PYPI=enabled."
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::PyPI answered $status for the maku project"
+          exit 1
+        fi
+    - name: Build the maku package
+      if: steps.maku.outputs.publish == 'true'
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+        echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([a-z0-9.+-]*)$' || { echo "bad version: $version"; exit 1; }
+        sed -i "s/0\.0\.0/$version/g" maku-alias/pyproject.toml
+        grep -q "inferencesh==$version\"" maku-alias/pyproject.toml
+        python -m build --no-isolation --outdir maku-dist maku-alias
+    - name: Publish the maku package
+      if: steps.maku.outputs.publish == 'true'
+      uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      with:
+        packages-dir: maku-dist/
+        skip-existing: true
