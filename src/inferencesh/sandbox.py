@@ -55,7 +55,7 @@ from .api.sandboxes import (
     _run_finished,
 )
 from .models.errors import APIError
-from .types import FilterOperator, SandboxDesiredState, SandboxStatus
+from .types import AppGPUResource, FilterOperator, SandboxDesiredState, SandboxStatus
 
 if TYPE_CHECKING:
     from .client import Inference, AsyncInference
@@ -83,6 +83,9 @@ Env = Union[Mapping[str, str], Sequence[str]]
 Content = Union[bytes, bytearray, memoryview, str]
 #: A login as create takes it: a provider slug, or ``{"slug": ..., "mode": "ask"}``.
 Credential = Union[str, Mapping[str, Any]]
+#: GPUs as create takes them (see ``Sandbox.create``): a count, an ``AppGPUResource``
+#: mapping, or an object with its fields as attributes.
+GPURequest = Union[int, AppGPUResource, Any]
 #: Anything that carries the sandboxes API: a client, or the API itself.
 SandboxClient = Union["Inference", SandboxesAPI]
 AsyncSandboxClient = Union["AsyncInference", AsyncSandboxesAPI]
@@ -319,8 +322,24 @@ def _not_found(ref: str) -> SandboxError:
     return SandboxError(f"no sandbox with id, remote id or name {ref}", status_code=404)
 
 
-def _create_request(name: Optional[str], fields: Dict[str, Any]) -> Any:
-    req = {k: v for k, v in fields.items() if v is not None}
+def _gpu_request(gpu: GPURequest) -> Dict[str, Any]:
+    """The create body's ``gpu``, an ``AppGPUResource``."""
+    if isinstance(gpu, int):
+        return {"count": gpu}
+    if isinstance(gpu, Mapping):
+        return dict(gpu)
+    attrs = {k: getattr(gpu, k, None) for k in AppGPUResource.__annotations__}
+    return {k: v for k, v in attrs.items() if v is not None}
+
+
+def _create_request(
+    name: Optional[str],
+    fields: Dict[str, Any],
+    gpu: Optional[GPURequest] = None,
+    desktop: bool = False,
+) -> Any:
+    own = {"image": "desktop" if desktop else None, "gpu": None if gpu is None else _gpu_request(gpu)}
+    req = {k: v for k, v in {**own, **fields}.items() if v is not None}
     req["name"] = name if name is not None else f"sandbox-{_random_suffix()}"
     return req
 
@@ -543,6 +562,8 @@ class Sandbox(_SandboxBase):
         vcpus: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        gpu: Optional[GPURequest] = None,
+        desktop: bool = False,
         keep: bool = False,
         wait: bool = True,
         timeout: float = READY_TIMEOUT,
@@ -554,6 +575,12 @@ class Sandbox(_SandboxBase):
         Args:
             name: Its name; ``sandbox-<random>`` when left out.
             vcpus, memory_mib, disk_mib: Its sizes; left out take the defaults.
+            gpu: Whole GPUs passed through: a count of nvidia GPUs, or
+                ``{"count": ..., "vram": ..., "type": ...}`` as an app asks for
+                its own (vram in bytes, 0 any; type "nvidia" or "any"), as a
+                mapping or an object. A GPU sandbox boots the GPU image (the
+                desktop with the NVIDIA userspace and Blender) and cannot pause.
+            desktop: Boot the desktop image (Xfce, Chromium, noVNC on port 6080).
             keep: Leave it running when ``with`` exits.
             wait: Wait until it runs and has its remote (default).
             timeout: Seconds to wait for it to be ready.
@@ -563,7 +590,7 @@ class Sandbox(_SandboxBase):
         """
         api = _sandboxes_of(client)
         sizes = {"vcpus": vcpus, "memory_mib": memory_mib, "disk_mib": disk_mib}
-        req = _create_request(name, {**sizes, **fields})
+        req = _create_request(name, {**sizes, **fields}, gpu, desktop)
         dto = _call("creating the sandbox", lambda: api.create(req).data)
         sb = cls(api, dto, keep)
         if wait:
@@ -873,6 +900,8 @@ class AsyncSandbox(_SandboxBase):
         vcpus: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        gpu: Optional[GPURequest] = None,
+        desktop: bool = False,
         keep: bool = False,
         wait: bool = True,
         timeout: float = READY_TIMEOUT,
@@ -882,7 +911,7 @@ class AsyncSandbox(_SandboxBase):
         """See Sandbox.create."""
         api = _async_sandboxes_of(client)
         sizes = {"vcpus": vcpus, "memory_mib": memory_mib, "disk_mib": disk_mib}
-        req = _create_request(name, {**sizes, **fields})
+        req = _create_request(name, {**sizes, **fields}, gpu, desktop)
         res = await _acall("creating the sandbox", api.create(req))
         sb = cls(api, res.data, keep)
         if wait:

@@ -784,6 +784,22 @@ async def test_create_names_the_sandbox_and_sends_no_handle_options(wire, mode):
     assert body["name"].startswith("sandbox-") and len(body["name"]) == len("sandbox-") + 8
 
 
+_GPU_ASK = {"count": 1, "vram": 24 << 30, "type": "any"}
+
+
+@pytest.mark.parametrize("kw, sent", [
+    ({"gpu": 2}, {"gpu": {"count": 2}}),
+    ({"gpu": _GPU_ASK}, {"gpu": _GPU_ASK}),
+    ({"gpu": SimpleNamespace(count=1, vram=0, type="nvidia")},
+     {"gpu": {"count": 1, "vram": 0, "type": "nvidia"}}),
+    ({"desktop": True}, {"image": "desktop"}),
+])
+async def test_create_sends_gpu_and_desktop(wire, mode, kw, sent):
+    wire.ok(RUNNING)
+    await call(handle_cls(mode).create(name="r", client=make_client(mode), **kw))
+    assert wire.calls[0]["body"] == {"name": "r", **sent}
+
+
 async def test_create_wait_false_returns_without_polling(wire, mode):
     wire.ok({"id": "sb1", "status": "pending"})
     sb = await call(handle_cls(mode).create(wait=False, client=make_client(mode)))
