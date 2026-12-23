@@ -605,6 +605,12 @@ class TestInternalToolsBuilder:
         config = internal_tools().jobs(False).build()
         assert config == {"jobs": False}
 
+    def test_view(self):
+        assert internal_tools().view().build() == {"view": True}
+        assert internal_tools().view(False).build() == {"view": False}
+        assert "view" not in internal_tools().all().build()
+        assert internal_tools().view().none().build()["view"] is True
+
     def test_all_and_none_leave_jobs_unset(self):
         assert "jobs" not in internal_tools().all().build()
         assert internal_tools().jobs().none().build()["jobs"] is True
