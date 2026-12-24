@@ -802,6 +802,24 @@ async def test_create_sends_gpu_and_desktop(wire, mode, kw, sent):
     assert wire.calls[0]["body"] == {"name": "r", **sent}
 
 
+@pytest.mark.parametrize("kw, sent", [
+    # an object's unset (None) attributes are left out of the body
+    ({"gpu": SimpleNamespace(count=1, vram=None, type=None)}, {"gpu": {"count": 1}}),
+    # a mapping is copied through as given
+    ({"gpu": {"count": 3}}, {"gpu": {"count": 3}}),
+    # desktop=False and no gpu add nothing
+    ({"desktop": False}, {}),
+    # an explicit image field wins over desktop=True
+    ({"desktop": True, "image": "custom"}, {"image": "custom"}),
+    # gpu and desktop travel together
+    ({"gpu": 1, "desktop": True}, {"gpu": {"count": 1}, "image": "desktop"}),
+])
+async def test_create_gpu_and_desktop_edge_cases(wire, mode, kw, sent):
+    wire.ok(RUNNING)
+    await call(handle_cls(mode).create(name="r", client=make_client(mode), **kw))
+    assert wire.calls[0]["body"] == {"name": "r", **sent}
+
+
 async def test_create_wait_false_returns_without_polling(wire, mode):
     wire.ok({"id": "sb1", "status": "pending"})
     sb = await call(handle_cls(mode).create(wait=False, client=make_client(mode)))
