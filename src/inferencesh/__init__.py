@@ -24,6 +24,9 @@ from .models import (
     LLMInput,
     LLMOutput,
     build_messages,
+    output_token_limit,
+    sampling_params,
+    SAMPLING_FIELDS,
     stream_generate,
     timing_context,
     # OutputMeta types
@@ -273,6 +276,9 @@ __all__ = [
     "LLMInput",
     "LLMOutput",
     "build_messages",
+    "output_token_limit",
+    "sampling_params",
+    "SAMPLING_FIELDS",
     "stream_generate",
     "timing_context",
     # OutputMeta types

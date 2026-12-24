@@ -21,8 +21,12 @@ LLM_INPUT_OVERRIDES = {
     # Dict for backward compat with build_openai_messages / build_tools
     "tools",
     # App defaults and validation Go cannot express
-    "system_prompt", "text", "role", "temperature", "top_p",
-    "context_size", "max_tokens", "reasoning_effort",
+    "system_prompt", "text", "role",
+    "context_size", "reasoning_effort",
+    # temperature, top_p and max_tokens keep the contract's type and its
+    # None default (unset is the model's default) and add only limits and
+    # descriptions, so they are not overrides: a default here is sent as if
+    # the caller set it (see test_llm_sampling.py).
 }
 
 CONTEXT_MESSAGE_OVERRIDES = {"images", "files", "tool_calls"}

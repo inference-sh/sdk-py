@@ -83,15 +83,88 @@ class LLMInput(llm_contract.LLMInput, BaseAppInput):
         default="you are a helpful assistant that can answer questions and help with tasks.",
     )
     context_size: int = Field(default=4096)
-    temperature: float = Field(default=0.7, ge=0.0, le=1.0)
-    top_p: float = Field(default=0.95, ge=0.0, le=1.0)
-    max_tokens: int = Field(default=64000)
+    # Sampling and output length have no default: unset is "the model's
+    # default", and a request carries only what the caller set plus the
+    # defaults the app declares for its model (sampling_params,
+    # output_token_limit). A schema default here would be sent as if the
+    # caller had set it, and the agent form saves schema defaults into the
+    # agent.
+    temperature: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Sampling temperature. Unset: the model's default.",
+    )
+    top_p: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Nucleus sampling probability. Unset: the model's default.",
+    )
+    max_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description="Most tokens to generate. Unset: the model's maximum output.",
+    )
     reasoning_effort: ReasoningEffortEnum = Field(default=ReasoningEffortEnum.NONE)
     # Dict for backward compat with build_openai_messages/build_tools
     tools: Optional[List[Dict[str, Any]]] = Field(default=None)
 
 BaseLLMInput = LLMInput
 ChatInput = LLMInput
+
+
+# The LLMSettings fields that shape sampling. Each is sent only when it has a
+# value: the caller's, or a default the app declares for its model.
+SAMPLING_FIELDS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "frequency_penalty",
+    "presence_penalty",
+    "repetition_penalty",
+    "seed",
+    "stop",
+)
+
+
+def _unset(name: str, value: Any) -> bool:
+    return value is None or (name == "stop" and not value)
+
+
+def sampling_params(
+    input_data: Any,
+    defaults: Optional[Dict[str, Any]] = None,
+    fields: tuple = SAMPLING_FIELDS,
+) -> Dict[str, Any]:
+    """The sampling values a request carries.
+
+    Every field the caller set (not None; an empty ``stop`` is unset), over
+    ``defaults``: what the app declares for its model, such as the model
+    vendor's recommended sampling. A field set by neither is left out, so
+    the provider applies the model's own default. Nothing generic is filled
+    in. ``fields`` narrows the names, for a provider that takes fewer.
+    """
+    defaults = defaults or {}
+    out: Dict[str, Any] = {}
+    for name in fields:
+        value = getattr(input_data, name, None)
+        if _unset(name, value):
+            value = defaults.get(name)
+        if _unset(name, value):
+            continue
+        out[name] = list(value) if name == "stop" else value
+    return out
+
+
+def output_token_limit(input_data: Any, model_max: Optional[int] = None) -> Optional[int]:
+    """The output token limit a request carries.
+
+    The caller's max_tokens, capped at ``model_max`` (the model's real
+    maximum output, as the app declares it); unset, ``model_max``. None
+    when neither is known: send no limit and the provider applies its own.
+    """
+    requested = getattr(input_data, "max_tokens", None)
+    if requested is None:
+        return model_max
+    requested = max(1, int(requested))
+    return min(requested, model_max) if model_max else requested
 
 
 # Deprecated no-op input mixins — all fields now on BaseLLMInput.
@@ -901,8 +974,8 @@ def stream_generate(
     transformer: Optional[ResponseTransformer] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[Union[llm_contract.ToolChoice, Dict[str, Any], str]] = None,
-    temperature: float = 0.7,
-    top_p: float = 0.95,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
     stop: Optional[List[str]] = None,
     verbose: bool = False,
     output_cls: type[BaseLLMOutput] = LLMOutput,
@@ -918,6 +991,10 @@ def stream_generate(
     with_deltas=False (default): yields cumulative output objects.
     with_deltas=True: yields (output, LLMDelta | None) tuples; the delta is
     derived after the transformer runs so <think> extraction is respected.
+
+    temperature, top_p, stop and every kwargs value are sent only when not
+    None: unset leaves them to llama.cpp. An app passes its model's sampling
+    as kwargs=sampling_params(input_data, MODEL_DEFAULTS).
     """
     if isinstance(tool_choice, llm_contract.ToolChoice):
         tool_choice = openai_tool_choice(tool_choice)
@@ -941,15 +1018,15 @@ def stream_generate(
         """Worker thread to run the model generation."""
         try:
             # Build completion kwargs
-            completion_kwargs = {
+            completion_kwargs: Dict[str, Any] = {
                 "messages": messages,
                 "stream": True,
-                "temperature": temperature,
-                "top_p": top_p,
-                "stop": stop,
             }
+            for name, value in (("temperature", temperature), ("top_p", top_p), ("stop", stop)):
+                if value is not None:
+                    completion_kwargs[name] = value
             if kwargs:
-                completion_kwargs.update(kwargs)
+                completion_kwargs.update({k: v for k, v in kwargs.items() if v is not None})
             if tools is not None:
                 completion_kwargs["tools"] = tools
             if tool_choice is not None:
