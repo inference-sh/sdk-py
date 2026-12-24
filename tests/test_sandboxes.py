@@ -27,6 +27,8 @@ from inferencesh import (
 import inferencesh.api.sandboxes as sandboxes_mod
 import inferencesh.sandbox as sandbox_mod
 from inferencesh.api.sandboxes import AsyncSandboxesAPI, SandboxesAPI
+from inferencesh.computer_use import AnthropicComputer, AsyncAnthropicComputer, action_for
+from inferencesh.sandbox import image_bytes
 
 BASE = "https://api.test"
 
@@ -1291,3 +1293,59 @@ async def test_credentials_a_refusal_is_a_sandbox_error(wire, mode):
     with pytest.raises(SandboxError, match="adding logins: HTTP 403") as info:
         await call(sb.credentials.add("gcp"))
     assert info.value.status_code == 403
+
+
+# --------------- sb.desktop and the computer-use driver ---------------
+
+SHOT = {"screen": {"w": 1920, "h": 1080}, "image": {"w": 1280, "h": 720}, "cursor": {"x": 5, "y": 6},
+        "screenshot": {"w": 1280, "h": 720, "size": 4, "content_type": "image/jpeg", "data": "anBlZw=="}}
+
+
+async def test_desktop_screenshot_and_act(wire, mode):
+    sb = await created(wire, mode)
+    wire.ok(SHOT)
+    res = await call(sb.desktop.screenshot(region={"x": 0, "y": 0, "w": 10, "h": 10}))
+    assert image_bytes(res) == b"jpeg"
+    wire.ok({k: v for k, v in SHOT.items() if k != "screenshot"})
+    await call(sb.desktop.act(kind="click", x=640, y=360, count=2))
+    assert [(c["method"], c["url"], c["body"]) for c in wire.calls] == [
+        ("POST", f"{BASE}/sandboxes/sb1/desktop/actions", {"kind": "screenshot", "region": {"x": 0, "y": 0, "w": 10, "h": 10}}),
+        ("POST", f"{BASE}/sandboxes/sb1/desktop/actions", {"kind": "click", "x": 640, "y": 360, "count": 2}),
+    ]
+
+
+async def test_desktop_act_needs_a_kind(wire, mode):
+    sb = await created(wire, mode)
+    with pytest.raises(SandboxError, match="needs a kind"):
+        await call(sb.desktop.act(x=1))
+    assert wire.calls == []
+
+
+def test_anthropic_actions_map_onto_desktop_actions():
+    cases = {
+        "double_click": ({"action": "double_click", "coordinate": [10, 20], "text": "shift"},
+                         {"kind": "click", "button": "left", "count": 2, "x": 10, "y": 20, "keys": "shift", "screenshot": True}),
+        "drag": ({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4]},
+                 {"kind": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "screenshot": True}),
+        "scroll": ({"action": "scroll", "coordinate": [5, 5], "scroll_direction": "up", "scroll_amount": 2},
+                   {"kind": "scroll", "x": 5, "y": 5, "direction": "up", "amount": 2, "screenshot": True}),
+        "hold": ({"action": "hold_key", "text": "shift", "duration": 1.5}, {"kind": "key", "keys": "shift", "hold_ms": 1500, "screenshot": True}),
+        "zoom": ({"action": "zoom", "region": [10, 10, 110, 60]}, {"kind": "screenshot", "region": {"x": 10, "y": 10, "w": 100, "h": 50}}),
+    }
+    for name, (tool_input, want) in cases.items():
+        got, pause = action_for(tool_input)
+        assert got == want, name
+        assert pause == 0
+    assert action_for({"action": "wait", "duration": 2}) == ({"kind": "screenshot"}, 2.0)
+    with pytest.raises(SandboxError):
+        action_for({"action": "teleport"})
+
+
+async def test_anthropic_computer_returns_text_and_image(wire, mode):
+    sb = await created(wire, mode)
+    computer = (AsyncAnthropicComputer if mode == "async" else AnthropicComputer)(sb)
+    wire.ok(SHOT)
+    blocks = await call(computer.run({"action": "left_click", "coordinate": [640, 360]}))
+    assert blocks[1] == {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "anBlZw=="}}
+    assert "anBlZw" not in blocks[0]["text"]
+    assert wire.calls[0]["body"] == {"kind": "click", "button": "left", "count": 1, "x": 640, "y": 360, "screenshot": True}

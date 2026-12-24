@@ -55,7 +55,7 @@ from .api.sandboxes import (
     _run_finished,
 )
 from .models.errors import APIError
-from .types import AppGPUResource, FilterOperator, SandboxDesiredState, SandboxStatus
+from .types import AppGPUResource, DesktopAction, FilterOperator, SandboxDesiredState, SandboxStatus
 
 if TYPE_CHECKING:
     from .client import Inference, AsyncInference
@@ -533,6 +533,47 @@ class SandboxCredentials:
         return _call(f"requesting {provider}", lambda: self._api.request_grant(self._sb.id, provider).data)
 
 
+class SandboxDesktop:
+    """The sandbox's desktop (``sb.desktop``): see it and drive it.
+
+    Coordinates are pixels of the screenshot: the screen scaled so its long
+    side is at most 1280, or ``max_side``; pass the same ``max_side`` on every
+    call. A desktop sandbox's desktop starts on the first action; a paused
+    sandbox is resumed. Each call returns a DesktopResult: ``screen`` and
+    ``image`` sizes, ``cursor``, and ``screenshot`` (its JPEG base64 in
+    ``data``) when one was taken; ``image_bytes`` decodes it.
+    """
+
+    def __init__(self, sandbox: "Sandbox", api: SandboxesAPI) -> None:
+        self._sb = sandbox
+        self._api = api
+
+    def act(self, action: Optional[DesktopAction] = None, **fields: Any) -> Dict[str, Any]:
+        """Do one action: ``act(kind="click", x=640, y=360)``, or a DesktopAction
+        dict. ``screenshot=True`` also returns the screen after it."""
+        body = _desktop_action(action, fields)
+        return _call(f"desktop {body.get('kind')}", lambda: self._api.desktop_act(self._sb.id, body).data)
+
+    def screenshot(self, *, region: Optional[Dict[str, int]] = None, max_side: Optional[int] = None) -> Dict[str, Any]:
+        """Take a screenshot, of ``region`` (x, y, w, h in screenshot pixels) when set."""
+        return self.act(kind="screenshot", region=region, max_side=max_side)
+
+
+def _desktop_action(action: Optional[DesktopAction], fields: Dict[str, Any]) -> Dict[str, Any]:
+    body: Dict[str, Any] = dict(action or {})
+    body.update({k: v for k, v in fields.items() if v is not None})
+    if not body.get("kind"):
+        raise SandboxError("a desktop action needs a kind: screenshot, move, click, down, up, drag, scroll, type or key")
+    return body
+
+
+def image_bytes(result: Dict[str, Any]) -> Optional[bytes]:
+    """The screenshot a desktop action returned, as JPEG bytes; None without one."""
+    shot = (result or {}).get("screenshot") or {}
+    data = shot.get("data")
+    return base64.b64decode(data) if data else None
+
+
 class Sandbox(_SandboxBase):
     """A sandbox: a box on our engines you run commands on.
 
@@ -553,6 +594,8 @@ class Sandbox(_SandboxBase):
         self.files = SandboxFiles(self, api)
         #: The sandbox's logins: list, add, revoke, request.
         self.credentials = SandboxCredentials(self, api)
+        #: The sandbox's desktop: screenshot, act.
+        self.desktop = SandboxDesktop(self, api)
 
     @classmethod
     def create(
@@ -880,6 +923,22 @@ class AsyncSandboxCredentials:
         return res.data
 
 
+class AsyncSandboxDesktop:
+    """Async ``SandboxDesktop``."""
+
+    def __init__(self, sandbox: "AsyncSandbox", api: AsyncSandboxesAPI) -> None:
+        self._sb = sandbox
+        self._api = api
+
+    async def act(self, action: Optional[DesktopAction] = None, **fields: Any) -> Dict[str, Any]:
+        body = _desktop_action(action, fields)
+        res = await _acall(f"desktop {body.get('kind')}", self._api.desktop_act(self._sb.id, body))
+        return res.data
+
+    async def screenshot(self, *, region: Optional[Dict[str, int]] = None, max_side: Optional[int] = None) -> Dict[str, Any]:
+        return await self.act(kind="screenshot", region=region, max_side=max_side)
+
+
 class AsyncSandbox(_SandboxBase):
     """Async ``Sandbox``: ``async with await AsyncSandbox.create(...) as sb``."""
 
@@ -891,6 +950,7 @@ class AsyncSandbox(_SandboxBase):
         super().__init__(api, dto, keep)
         self.files = AsyncSandboxFiles(self, api)
         self.credentials = AsyncSandboxCredentials(self, api)
+        self.desktop = AsyncSandboxDesktop(self, api)
 
     @classmethod
     async def create(

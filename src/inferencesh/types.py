@@ -1182,6 +1182,10 @@ class DeployWarning(TypedDict, total=False):
     # Function is the function the warning is about, when it is about one.
     function: str
     message: str
+    # Action is what clears the warning, when one action does (saving a
+    # provider's key for the workspace: set_secret with Provider and
+    # Workspace).
+    action: Optional[ErrorActionMeta]
 
 # AppStoreListingDTO for API responses
 class AppStoreListingDTO(TypedDict, total=False):
@@ -2296,11 +2300,38 @@ class VisibilityNotAllowedMeta(TypedDict, total=False):
 # credential does not hold. The detail says what would hold it.
 class ScopeRefusedMeta(TypedDict, total=False):
     required_scope: Scope
+    # Action is what clears the refusal, when the caller can act on it:
+    # grant_scope (add RequiredScope to this credential: a CLI login's
+    # scope grant, an API key's holder at /settings/keys/<id>) or login
+    # (sign in as the account holder, or approve the login again with
+    # RequiredScope). Empty when nothing the caller does would help.
+    action: ErrorAction
     # APIKeyID is the id of the API key the request was made with, when it
     # was one and the scope is one a key may hold (insufficient_scope): its
     # holder adds the scope at /settings/keys/<id>?grant=<scope>. Never set
     # for another credential.
     api_key_id: str
+
+# ErrorActionMeta is the meta of an error, or the action of a warning or
+# finding, that one action clears: the action and what it takes. Only the
+# fields the action names are set.
+class ErrorActionMeta(TypedDict, total=False):
+    action: ErrorAction
+    # RequiredScope: grant_scope, login.
+    required_scope: Scope
+    # Secret: set_secret, the secret's name (OPENAI_API_KEY).
+    secret: str
+    # Provider: set_secret, the provider whose key to save.
+    provider: str
+    # Workspace: set_secret, save it as the workspace's, not the person's.
+    workspace: bool
+    # Server: connect_mcp, the server's slug.
+    server: str
+    # Remote: update_cli, the remote whose CLI is too old (its id), empty
+    # for the caller's own CLI.
+    remote: str
+    # MinVersion: update_cli, the first version that does it.
+    min_version: str
 
 # MCPInsufficientScopeMeta is the meta of an mcp_insufficient_scope error:
 # the server, the login provider to add scopes on, the scopes the server's
@@ -3296,6 +3327,100 @@ class SandboxLimitsDTO(TypedDict, total=False):
     idle_timeout_max: int
     # DiskKeptFor is how long a stopped sandbox's disk is kept, in seconds.
     disk_kept_for: int
+
+# DesktopAction is one action on a sandbox's desktop. Each kind reads its
+# own fields.
+class DesktopAction(TypedDict, total=False):
+    kind: DesktopActionKind
+    # X, Y: where, in screenshot pixels. Required by move and drag;
+    # click, down, up and scroll act where the pointer is when unset.
+    x: Optional[int]
+    y: Optional[int]
+    # ToX, ToY: where a drag ends.
+    to_x: Optional[int]
+    to_y: Optional[int]
+    # Button: left (default), middle or right. click, down, up.
+    button: str
+    # Count: clicks, 1 (default) to 3 (a double or triple click).
+    count: int
+    # Direction: up, down, left or right. scroll.
+    direction: str
+    # Amount: wheel clicks, 1 to 50 (default 3). scroll.
+    amount: int
+    # Text: what type types.
+    text: str
+    # Keys: for key, xdotool key names, combos joined by + and several
+    # separated by spaces ("ctrl+l", "Return", "ctrl+shift+t"); for click
+    # and scroll, modifiers held during it ("shift", "ctrl").
+    keys: str
+    # Repeat: how many times key presses Keys, 1 (default) to 50.
+    repeat: int
+    # HoldMs: key holds Keys down this long, up to 10000 ms, in place of a
+    # press.
+    hold_ms: int
+    # Region: screenshot only this part of the screen, in screenshot
+    # pixels, at up to MaxSide on its long side (a zoom).
+    region: Optional[DesktopRegion]
+    # Screenshot: also return a screenshot taken after the action.
+    screenshot: bool
+    # MaxSide: the long side of the screenshot and of the coordinate space,
+    # in pixels (DesktopDefaultMaxSide when unset; at most the screen's).
+    max_side: int
+
+# DesktopRegion is a rectangle on the screen, in screenshot pixels.
+class DesktopRegion(TypedDict, total=False):
+    x: int
+    y: int
+    w: int
+    h: int
+
+# DesktopSize is a width and height in pixels.
+class DesktopSize(TypedDict, total=False):
+    w: int
+    h: int
+
+# DesktopPoint is a position in screenshot pixels.
+class DesktopPoint(TypedDict, total=False):
+    x: int
+    y: int
+
+# DesktopResult is what a desktop action answers: the facts every action
+# reports, and the screenshot when one was taken.
+class DesktopResult(TypedDict, total=False):
+    # Screen is the real screen's size; Image the coordinate space every
+    # x and y is in (the screen scaled to MaxSide).
+    screen: DesktopSize
+    image: DesktopSize
+    # Cursor is where the pointer is after the action.
+    cursor: DesktopPoint
+    # Started: the desktop was not running and was started for this action.
+    started: bool
+    # Resumed: the sandbox was paused and was resumed for this action.
+    resumed: bool
+    # Screenshot is the screenshot, when the action took one.
+    screenshot: Optional[DesktopScreenshot]
+
+# DesktopScreenshot is a screenshot an action took: a JPEG of W by H
+# pixels, Size bytes.
+class DesktopScreenshot(TypedDict, total=False):
+    w: int
+    h: int
+    size: int
+    content_type: str
+    # Data is the image, base64, in a REST answer.
+    data: str
+
+# DesktopUpload is the input of the run that uploads an action's screenshot
+# (Args DesktopUploadArg): the action's run, whose screenshot the box
+# keeps until then, and the upload URL minted for its size.
+class DesktopUpload(TypedDict, total=False):
+    shot: str
+    url: str
+
+# DesktopTypes is a phantom type for gotypegen dependency tracing: the
+# desktop's request, answer and enum for the SDKs and belt.
+class DesktopTypes(TypedDict, total=False):
+    pass
 
 # SandboxPortRequest opens a sandbox's port on its own HTTPS URL
 # (POST /sandboxes/{id}/ports).
@@ -6862,7 +6987,9 @@ class EngineCapability(str, Enum):
     # holds no worker, sized by the start, and refuses one it has no room
     # for (SandboxBoxReasonNoRoom). The API then places sandboxes there by
     # size, against the engine's capacity, instead of leasing a worker
-    # (INF-1158).
+    # (INF-1158). Only an engine the API put on sized sandboxes says it
+    # (EngineRegisterResponse.SizedSandboxes), and the API keeps it only of
+    # an engine setting sandboxes.sized_engines names.
     SIZED_SANDBOXES = "sized_sandboxes"
     # EngineCapabilitySizedWorkers: the engine registers no CPU slots
     # (EngineRegisterRequest.SizedWorkers) and makes a CPU app worker when a
@@ -7071,7 +7198,7 @@ class ErrorCode(str, Enum):
     # meta (MCPInsufficientScopeMeta) names the scopes it asked for; adding
     # them to the login (POST /credentials/{provider}/scopes) mends it.
     MCP_INSUFFICIENT_SCOPE = "mcp_insufficient_scope"
-    # Admin elevation ("belt admin elevate"). AdminSessionRequired (403): a
+    # Admin elevation (POST /auth/elevate). AdminSessionRequired (403): a
     # platform admin's credential that carries no admin power reached an
     # admin route; a CLI login gets it by elevating. CLISessionRequired
     # (403): only a CLI login may ask to be elevated. AdminRequired (403):
@@ -7195,6 +7322,28 @@ class ErrorCode(str, Enum):
     REMOTE_TIMEOUT = "remote_timeout"
     HARNESS_NOT_DRIVABLE = "harness_not_drivable"
     HARNESS_TOO_OLD = "harness_too_old"
+
+class ErrorAction(str, Enum):
+    # ErrorActionGrantScope: add RequiredScope to the credential the
+    # request was made with (a CLI login's scope grant, POST
+    # /device/auth/grant; an API key's holder adds it to the key).
+    GRANT_SCOPE = "grant_scope"
+    # ErrorActionElevateAdmin: a platform admin's CLI login asks for admin
+    # access (POST /auth/elevate) and approves it from their own sign-in.
+    ELEVATE_ADMIN = "elevate_admin"
+    # ErrorActionLogin: sign in again (a new CLI login, or the account
+    # holder's own sign-in). With RequiredScope, approve that scope on it.
+    LOGIN = "login"
+    # ErrorActionUpdateCLI: update the CLI on Remote (its daemon) to
+    # MinVersion or later; with no Remote, the caller's own CLI.
+    UPDATE_CLI = "update_cli"
+    # ErrorActionSetSecret: save the secret Secret, or with Provider a key
+    # for that provider; Workspace saves it for the workspace rather than
+    # the person.
+    SET_SECRET = "set_secret"
+    # ErrorActionConnectMCP: connect the MCP server Server from the
+    # workspace once, so its tools are listed.
+    CONNECT_MCP = "connect_mcp"
 
 class PublishQuarantineReason(str, Enum):
     # PublishQuarantineNewAccount: the account is younger than the
@@ -7333,6 +7482,28 @@ class SandboxFileKind(str, Enum):
     DIR = "dir"
     LINK = "link"
     OTHER = "other"
+
+class DesktopActionKind(str, Enum):
+    # DesktopActionScreenshot takes a screenshot (of Region, when set).
+    DESKTOP_ACTION_SCREENSHOT = "screenshot"
+    # DesktopActionMove moves the pointer to X, Y.
+    DESKTOP_ACTION_MOVE = "move"
+    # DesktopActionClick clicks Button Count times, at X, Y when set.
+    DESKTOP_ACTION_CLICK = "click"
+    # DesktopActionDown presses Button and holds it, at X, Y when set.
+    DESKTOP_ACTION_DOWN = "down"
+    # DesktopActionUp releases Button, at X, Y when set.
+    DESKTOP_ACTION_UP = "up"
+    # DesktopActionDrag presses the left button at X, Y, moves to ToX, ToY and
+    # releases it.
+    DESKTOP_ACTION_DRAG = "drag"
+    # DesktopActionScroll turns the wheel Amount clicks in Direction, at X, Y
+    # when set.
+    DESKTOP_ACTION_SCROLL = "scroll"
+    # DesktopActionType types Text.
+    DESKTOP_ACTION_TYPE = "type"
+    # DesktopActionKey presses Keys, Repeat times or held for HoldMs.
+    DESKTOP_ACTION_KEY = "key"
 
 class SandboxSnapshotStatus(str, Enum):
     # SandboxSnapshotPending: the engine is copying the disk.
