@@ -35,7 +35,7 @@ def _point(value: Any, name: str) -> Tuple[int, int]:
     return int(value[0]), int(value[1])
 
 
-def action_for(tool_input: Dict[str, Any], max_side: Optional[int] = None) -> Tuple[Optional[Dict[str, Any]], float]:
+def action_for(tool_input: Dict[str, Any], max_side: Optional[int] = None) -> Tuple[Dict[str, Any], float]:
     """The desktop action for one computer tool call, and how long to wait
     before it (``wait``). A ``wait`` alone is a screenshot after the pause."""
     a = tool_input.get("action")
@@ -107,6 +107,11 @@ def content_for(tool_input: Dict[str, Any], result: Dict[str, Any]) -> List[Dict
     return blocks
 
 
+def _tool_param(res: Dict[str, Any], tool_type: str, name: str) -> Dict[str, Any]:
+    img = res.get("image") or {}
+    return {"type": tool_type, "name": name, "display_width_px": img.get("w"), "display_height_px": img.get("h")}
+
+
 class AnthropicComputer:
     """Anthropic's ``computer`` tool on a ``Sandbox``'s desktop."""
 
@@ -116,9 +121,7 @@ class AnthropicComputer:
 
     def tool_param(self, tool_type: str = "computer_20250124", name: str = "computer") -> Dict[str, Any]:
         """The tool for a Messages request, its display the screenshot's size."""
-        res = self.sandbox.desktop.screenshot(max_side=self.max_side)
-        img = res.get("image") or {}
-        return {"type": tool_type, "name": name, "display_width_px": img.get("w"), "display_height_px": img.get("h")}
+        return _tool_param(self.sandbox.desktop.screenshot(max_side=self.max_side), tool_type, name)
 
     def run(self, tool_input: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Do one computer tool call; returns its result's content blocks."""
@@ -136,9 +139,7 @@ class AsyncAnthropicComputer:
         self.max_side = max_side
 
     async def tool_param(self, tool_type: str = "computer_20250124", name: str = "computer") -> Dict[str, Any]:
-        res = await self.sandbox.desktop.screenshot(max_side=self.max_side)
-        img = res.get("image") or {}
-        return {"type": tool_type, "name": name, "display_width_px": img.get("w"), "display_height_px": img.get("h")}
+        return _tool_param(await self.sandbox.desktop.screenshot(max_side=self.max_side), tool_type, name)
 
     async def run(self, tool_input: Dict[str, Any]) -> List[Dict[str, Any]]:
         action, pause = action_for(tool_input, self.max_side)
