@@ -24,6 +24,7 @@ from ..types import (
     CreateSandboxRequest,
     UpdateSandboxRequest,
     CursorListRequest,
+    DesktopAction,
     SandboxCredential,
     SandboxDTO,
     SandboxFileTransferDTO,
@@ -665,6 +666,13 @@ class SandboxesAPI:
         """
         return self._client._request("post", f"{_grants_path(sandbox_id)}/requests", data=SandboxGrantRequestBody(provider=provider))
 
+    def desktop_act(self, sandbox_id: str, action: DesktopAction) -> Response:
+        """Do one action on a sandbox's desktop (computer use): a screenshot,
+        the pointer, the keyboard. Coordinates are screenshot pixels. Returns
+        once it is done; Response wraps a DesktopResult, whose ``screenshot``
+        carries the JPEG in ``data`` (base64) when one was taken."""
+        return self._client._request("post", f"/sandboxes/{_q(sandbox_id)}/desktop/actions", data=action)
+
     def limits(self) -> Response:
         """What the team may run now, and the sizes one sandbox may ask for.
 
@@ -925,6 +933,10 @@ class AsyncSandboxesAPI:
         return await self._client._request(
             "post", f"{_grants_path(sandbox_id)}/requests", data=SandboxGrantRequestBody(provider=provider)
         )
+
+    async def desktop_act(self, sandbox_id: str, action: DesktopAction) -> Response:
+        """See SandboxesAPI.desktop_act."""
+        return await self._client._request("post", f"/sandboxes/{_q(sandbox_id)}/desktop/actions", data=action)
 
     async def limits(self) -> Response:
         """See SandboxesAPI.limits."""
