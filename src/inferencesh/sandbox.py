@@ -39,6 +39,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     NoReturn,
     Tuple,
@@ -83,9 +84,18 @@ Env = Union[Mapping[str, str], Sequence[str]]
 Content = Union[bytes, bytearray, memoryview, str]
 #: A login as create takes it: a provider slug, or ``{"slug": ..., "mode": "ask"}``.
 Credential = Union[str, Mapping[str, Any]]
+
+
+class _GPUFields(Protocol):
+    """An object with ``AppGPUResource``'s fields as attributes; unset (None) ones are left out."""
+
+    @property
+    def count(self) -> Optional[int]: ...
+
+
 #: GPUs as create takes them (see ``Sandbox.create``): a count, an ``AppGPUResource``
 #: mapping, or an object with its fields as attributes.
-GPURequest = Union[int, AppGPUResource, Any]
+GPURequest = Union[int, AppGPUResource, _GPUFields]
 #: Anything that carries the sandboxes API: a client, or the API itself.
 SandboxClient = Union["Inference", SandboxesAPI]
 AsyncSandboxClient = Union["AsyncInference", AsyncSandboxesAPI]
