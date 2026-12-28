@@ -82,7 +82,10 @@ class LLMInput(llm_contract.LLMInput, BaseAppInput):
     system_prompt: str = Field(
         default="you are a helpful assistant that can answer questions and help with tasks.",
     )
-    context_size: int = Field(default=4096)
+    # The context window agents compact against. 32k at the least: a 4096
+    # window is smaller than an agent's own system prompt and tools, and
+    # compacted on every turn. Apps set their model's real window.
+    context_size: int = Field(default=32768)
     # Sampling and output length have no default: unset is "the model's
     # default", and a request carries only what the caller set plus the
     # defaults the app declares for its model (sampling_params,
