@@ -882,6 +882,15 @@ class ResponseTransformer:
                     # Estimate token count from character count (rough approximation)
                     token_count = len(self.state.reasoning) // 4
                     self.timing.end_reasoning(token_count)
+        elif "</think>" in self.state.buffer:
+            # The opening tag was in the prompt or dropped by the model
+            # (Magistral, Qwen3 and DeepSeek templates can open <think> for
+            # it): the text before </think> is reasoning.
+            reasoning_text, response_text = self.state.buffer.split("</think>", 1)
+            self.state.reasoning = reasoning_text.strip()
+            self.state.response = response_text.strip()
+            self.state.state_changes["reasoning_started"] = True
+            self.state.state_changes["reasoning_ended"] = True
         else:
             self.state.response = self.state.buffer
 

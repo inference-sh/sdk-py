@@ -86,6 +86,14 @@ class TestStreamGenerate:
         response = "".join(d.response for _, d in pairs if d and d.response)
         assert reasoning == "plan" and response == "answer"
 
+    def test_closing_think_tag_alone_splits_reasoning_from_response(self):
+        # Magistral leaves out the opening <think>; the reply must not
+        # carry the reasoning or the </think> tag.
+        pairs = run(FakeLlama(["plan", " more", "</think>", "\n\nanswer"]), with_deltas=True)
+        final = pairs[-1][0]
+        assert final.reasoning == "plan more" and final.response == "answer"
+        assert "</think>" not in final.response
+
     def test_llminput_params_translated_for_llamacpp(self):
         model = FakeLlama(["x"])
         run(model,
