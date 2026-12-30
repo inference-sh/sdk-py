@@ -6843,6 +6843,10 @@ class LLMInput(LLMSettings, TypedDict, total=False):
     role: ChatMessageRole
     reasoning: Optional[str]
     tool_call_id: Optional[str]
+    # CacheKey is a stable id of the conversation, the same on each of its
+    # calls. Providers that route requests or key their prompt cache on a
+    # client id get it (OpenRouter's session_id, OpenAI's prompt_cache_key).
+    cache_key: Optional[str]
 
 # LLMDeltaEvent is a typed alias for backward compatibility.
 LLMDeltaEvent = DeltaEvent

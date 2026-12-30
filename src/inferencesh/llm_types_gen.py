@@ -342,6 +342,10 @@ class LLMInput(BaseModel):
     role: Optional[ChatMessageRole] = None
     reasoning: Optional[str] = None
     tool_call_id: Optional[str] = None
+    # CacheKey is a stable id of the conversation, the same on each of its
+    # calls. Providers that route requests or key their prompt cache on a
+    # client id get it (OpenRouter's session_id, OpenAI's prompt_cache_key).
+    cache_key: Optional[str] = None
     system_prompt: str = ""
     context_size: int = 0
     temperature: Optional[float] = None
